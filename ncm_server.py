@@ -1,0 +1,818 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "mcp>=1.26.0,<2",
+#   "uvicorn>=0.34.0",
+#   "requests>=2.31",
+#   "pycryptodome>=3.20",
+#   "qrcode[pil]>=7.4",
+# ]
+# ///
+"""NetEase Cloud Music MCP: search the catalogue and manage your own library (playlists, liked
+songs, daily recommendations) through music.163.com's web API. Sign in by scanning a QR code with
+the NetEase Cloud Music app; no password ever passes through the server.
+
+Runs over stdio by default (Claude Desktop / Claude Code). `--http` serves Streamable HTTP on
+127.0.0.1 (for a tunnel such as Tailscale Funnel); set NCM_MCP_PATH to a secret path when exposed.
+
+What tools tell the model: a normal result carries no "in case of trouble" text. A failure carries
+only an error code; what it means and what can be done is in ncm_troubleshoot."""
+import argparse, base64, functools, getpass, hashlib, io, json, os, pathlib, random, secrets, string, sys, threading, time, traceback
+from typing import Any
+
+import qrcode
+import requests
+from Crypto.Cipher import AES
+from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.transport_security import TransportSecuritySettings
+
+HOME = pathlib.Path(os.environ.get("NCM_MCP_HOME") or (pathlib.Path.home() / ".config" / "netease-music-mcp"))
+SESSION_FILE = HOME / "session.json"
+LOG_FILE = HOME / "server.log"
+BASE = "https://music.163.com"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0.0.0 Safari/537.36")
+
+PORT = int(os.environ.get("NCM_MCP_PORT", "8790"))
+MCP_PATH = os.environ.get("NCM_MCP_PATH", "/mcp")
+# HTTP mode is protected by OAuth (plus optional API keys) unless --no-auth is given. The public URL
+# is where clients reach this server (e.g. through a tunnel); it is the OAuth issuer.
+_HTTP_AUTH = "--http" in sys.argv and "--no-auth" not in sys.argv
+PUBLIC_URL = (os.environ.get("NCM_MCP_PUBLIC_URL") or f"http://127.0.0.1:{PORT}").rstrip("/")
+_auth_kwargs = {}
+_provider = None
+if _HTTP_AUTH:
+    import ncm_auth
+    from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+    _provider = ncm_auth.Provider(ncm_auth.Store(HOME / "auth.json"), PUBLIC_URL, log=lambda m: log(m))
+    _auth_kwargs = dict(
+        auth_server_provider=_provider,
+        auth=AuthSettings(
+            issuer_url=PUBLIC_URL, resource_server_url=PUBLIC_URL + MCP_PATH, validate_token_resource=False,
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True)),
+    )
+
+# Optional server icon (MCP serverInfo.icons). Not shipped with the project: point NCM_MCP_ICON at an image
+# file of your own. In HTTP mode the server serves it at <public url>/icon.<ext>.
+_ICON_FILE = pathlib.Path(os.environ["NCM_MCP_ICON"]) if os.environ.get("NCM_MCP_ICON") else None
+_ICON_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml", ".webp": "image/webp"}
+_icon_kwargs = {}
+if _ICON_FILE and _ICON_FILE.is_file() and _ICON_FILE.suffix.lower() in _ICON_TYPES:
+    from mcp.types import Icon
+    _icon_mime = _ICON_TYPES[_ICON_FILE.suffix.lower()]
+    if "--http" in sys.argv:
+        _icon_src = f"{PUBLIC_URL}/icon{_ICON_FILE.suffix.lower()}"
+    else:
+        _icon_src = f"data:{_icon_mime};base64," + base64.b64encode(_ICON_FILE.read_bytes()).decode()
+    _icon_kwargs = {"icons": [Icon(src=_icon_src, mimeType=_icon_mime)]}
+
+mcp = FastMCP(
+    "NetEase Cloud Music", stateless_http=True, host="127.0.0.1", port=PORT, streamable_http_path=MCP_PATH,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False), **_auth_kwargs, **_icon_kwargs,
+)
+
+if _icon_kwargs and "--http" in sys.argv:
+    @mcp.custom_route(f"/icon{_ICON_FILE.suffix.lower()}", methods=["GET"])
+    async def _icon(request):
+        from starlette.responses import Response
+        return Response(_ICON_FILE.read_bytes(), media_type=_icon_mime, headers={"Cache-Control": "public, max-age=86400"})
+
+if _provider:
+    @mcp.custom_route("/oauth/login", methods=["GET", "POST"])
+    async def _oauth_login(request):
+        return await _provider.login_page(request)
+
+    @mcp.custom_route("/oauth/setup", methods=["GET", "POST"])
+    async def _oauth_setup(request):
+        return await _provider.setup_page(request)
+
+
+def log(msg):
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%m-%d %H:%M:%S] ") + str(msg)[:2000] + "\n")
+    except Exception:
+        pass
+
+
+# ─── errors ──────────────────────────────────────────────────────────────────
+
+class NcmError(Exception):
+    """A failure the model sees as a bare code (plus NetEase's own message for NCM_REJECTED)."""
+    def __init__(self, code, detail=""):
+        self.code, self.detail = code, detail
+        super().__init__(code + (f": {detail}" if detail else "") + " (see ncm_troubleshoot)")
+
+
+HANDBOOK = {
+    "SIGN_IN_NEEDED": {
+        "what": "This tool needs a signed-in NetEase Cloud Music account and there is none (or it was signed out).",
+        "model_can": "Call ncm_login to get a QR code and show it to the user.",
+        "user_can": "Scan the QR code with the NetEase Cloud Music app (Me / 我的 → scan icon) and confirm on the phone.",
+    },
+    "NCM_UNREACHABLE": {
+        "what": "music.163.com did not answer (network problem or timeout).",
+        "model_can": "Try once more a little later. Do not loop.",
+        "user_can": "Check the computer running this server is online.",
+    },
+    "NCM_REJECTED": {
+        "what": "NetEase refused the request and gave the reason shown after the code (for example an id that does not exist, or a playlist that is not yours).",
+        "model_can": "Read the reason; fix the input if it was wrong. Do not repeat the same request.",
+        "user_can": "Nothing, unless the reason says otherwise.",
+    },
+    "RATE_LIMITED": {
+        "what": "NetEase's anti-abuse system refused the request (too many requests, or it judged the network risky).",
+        "model_can": "Stop calling tools for a few minutes and tell the user.",
+        "user_can": "Wait a while. If it keeps happening, open music.163.com in a browser once while signed in.",
+    },
+    "TOOL_FAULT": {
+        "what": "Something unexpected went wrong inside this MCP server (details are in its log).",
+        "model_can": "Tell the user this tool failed. Do not retry the same call.",
+        "user_can": "Report it to whoever maintains the server, with the time it happened.",
+    },
+}
+
+
+def _coded(fn):
+    @functools.wraps(fn)
+    def w(*a, **k):
+        try:
+            return fn(*a, **k)
+        except NcmError as e:
+            log(f"{fn.__name__}: {e}")
+            raise
+        except requests.RequestException as e:
+            log(f"{fn.__name__}: network {e!r}")
+            raise NcmError("NCM_UNREACHABLE")
+        except Exception:
+            log(f"{fn.__name__}: {traceback.format_exc()}")
+            raise NcmError("TOOL_FAULT")
+    return w
+
+
+# ─── weapi ───────────────────────────────────────────────────────────────────
+# music.163.com's web player encrypts every request body: AES-CBC with a fixed key, then AES-CBC
+# again with a random key that is sent RSA-encrypted (no padding) next to it.
+
+_PRESET = b"0CoJUm6Qyw8W8jud"
+_IV = b"0102030405060708"
+_MOD = int(
+    "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e41"
+    "7629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575c"
+    "ce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7", 16)
+
+
+def _aes(data: bytes, key: bytes) -> bytes:
+    pad = 16 - len(data) % 16
+    return base64.b64encode(AES.new(key, AES.MODE_CBC, _IV).encrypt(data + bytes([pad]) * pad))
+
+
+def _weapi_form(obj) -> dict:
+    sk = "".join(random.choice(string.ascii_letters + string.digits) for _ in range(16)).encode()
+    params = _aes(_aes(json.dumps(obj, separators=(",", ":")).encode(), _PRESET), sk).decode()
+    enc = format(pow(int(sk[::-1].hex(), 16), 0x10001, _MOD), "x").zfill(256)
+    return {"params": params, "encSecKey": enc}
+
+
+_lock = threading.Lock()
+_session = None
+
+
+def _load_session():
+    global _session
+    with _lock:
+        if _session is None:
+            s = requests.Session()
+            s.headers.update({"User-Agent": UA, "Referer": BASE + "/", "Origin": BASE})
+            try:
+                data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+                for k, v in data.get("cookies", {}).items():
+                    s.cookies.set(k, v, domain=".music.163.com", path="/")
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                log(f"session file unreadable: {e!r}")
+            if not s.cookies.get("NMTID"):
+                try:
+                    s.get(BASE + "/", timeout=15)
+                except requests.RequestException:
+                    pass
+            _session = s
+        return _session
+
+
+def _save_session(s):
+    HOME.mkdir(parents=True, exist_ok=True)
+    keep = {c.name: c.value for c in s.cookies if c.domain.endswith("163.com")}
+    SESSION_FILE.write_text(json.dumps({"cookies": keep, "savedAt": int(time.time())}), encoding="utf-8")
+    try:
+        os.chmod(SESSION_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _signed_in_cookie() -> bool:
+    return bool(_load_session().cookies.get("MUSIC_U"))
+
+
+def api(path, obj=None, need_login=False):
+    """POST /weapi/<path>; returns the JSON body, or raises NcmError."""
+    s = _load_session()
+    if need_login and not s.cookies.get("MUSIC_U"):
+        raise NcmError("SIGN_IN_NEEDED")
+    csrf = s.cookies.get("__csrf") or ""
+    body = dict(obj or {})
+    body["csrf_token"] = csrf
+    r = s.post(f"{BASE}/weapi/{path}", params={"csrf_token": csrf}, data=_weapi_form(body), timeout=20)
+    if r.status_code >= 500:
+        raise NcmError("NCM_UNREACHABLE")
+    try:
+        j = r.json()
+    except ValueError:
+        log(f"{path}: HTTP {r.status_code} non-JSON {r.text[:200]!r}")
+        raise NcmError("NCM_UNREACHABLE")
+    code = j.get("code")
+    if code == 200:
+        return j
+    msg = j.get("message") or j.get("msg") or ""
+    log(f"{path}: code {code} {msg!r}")
+    if code in (301, 302) or code == 50000005 and need_login:
+        raise NcmError("SIGN_IN_NEEDED")
+    if code in (-460, -462, 405, 509):
+        raise NcmError("RATE_LIMITED")
+    raise NcmError("NCM_REJECTED", f"{code} {msg}".strip())
+
+
+# ─── shaping ─────────────────────────────────────────────────────────────────
+
+def _img(url, size=300):
+    return f"{url}?param={size}y{size}" if url else None
+
+
+def _song(s, priv=None):
+    """One compact song from either song/detail ('ar','al','dt') or search/get ('artists','album','duration')."""
+    ar = s.get("ar") or s.get("artists") or []
+    al = s.get("al") or s.get("album") or {}
+    out = {
+        "id": s["id"],
+        "name": s.get("name"),
+        "artists": [a.get("name") for a in ar if a.get("name")],
+        "album": al.get("name"),
+        "albumId": al.get("id"),
+        "duration": _mmss(s.get("dt") or s.get("duration")),
+    }
+    if s.get("alia") or s.get("alias"):
+        out["alias"] = (s.get("alia") or s.get("alias"))[0]
+    if al.get("picUrl"):
+        out["cover"] = _img(al["picUrl"])
+    fee = s.get("fee")
+    if fee in (1, 4):
+        out["vip"] = True
+    p = priv or s.get("privilege")
+    if p is not None and (p.get("st", 0) < 0 or p.get("pl", 1) == 0) and p.get("cs") is not True:
+        out["playable"] = False
+    return out
+
+
+def _mmss(ms):
+    if not ms:
+        return None
+    sec = int(ms) // 1000
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _songs_by_id(ids):
+    ids = [int(i) for i in ids]
+    out = []
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        j = api("v3/song/detail", {"c": json.dumps([{"id": x} for x in chunk])})
+        privs = {p["id"]: p for p in j.get("privileges") or []}
+        found = {s["id"]: s for s in j.get("songs") or []}
+        out += [_song(found[x], privs.get(x)) for x in chunk if x in found]
+    return out
+
+
+def _playlist_head(p):
+    out = {
+        "id": p["id"], "name": p.get("name"), "tracks": p.get("trackCount"),
+        "creator": (p.get("creator") or {}).get("nickname"),
+    }
+    if p.get("coverImgUrl") or p.get("picUrl"):
+        out["cover"] = _img(p.get("coverImgUrl") or p.get("picUrl"))
+    if p.get("playCount"):
+        out["plays"] = p["playCount"]
+    if p.get("privacy") == 10:
+        out["private"] = True
+    if p.get("specialType") == 5:
+        out["likedSongs"] = True
+    return out
+
+
+_me_cache = {}
+
+
+def _me():
+    if _me_cache.get("uid") and _me_cache.get("cookie") == _load_session().cookies.get("MUSIC_U"):
+        return _me_cache
+    j = api("w/nuser/account/get", need_login=True)
+    acc, prof = j.get("account") or {}, j.get("profile") or {}
+    if not acc.get("id") or not prof:
+        raise NcmError("SIGN_IN_NEEDED")
+    _me_cache.update(uid=acc["id"], nickname=prof.get("nickname"), vip=acc.get("vipType", 0) > 0,
+                     cookie=_load_session().cookies.get("MUSIC_U"))
+    return _me_cache
+
+
+# ─── sign-in ─────────────────────────────────────────────────────────────────
+
+# The web player's QR flow (weapi, type=1) is stopped by NetEase's risk check at the confirm step
+# (code 8821, "behaviour verification"): a script carries none of the browser fingerprint tokens.
+# The desktop client's flow (eapi on interface.music.163.com, type=3, a chainId in the QR URL and
+# a stable deviceId) goes through. Tested 2026-12-05 from outside mainland China.
+
+_EAPI_KEY = b"e82ckenh8dichen8"
+_PC_APPVER = "3.1.17.204416"
+_PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+          f"Chrome/91.0.4472.164 NeteaseMusicDesktop/{_PC_APPVER}")
+
+
+def _eapi_form(path, obj) -> dict:
+    text = json.dumps(obj, separators=(",", ":"))
+    dig = hashlib.md5(f"nobody{path}use{text}md5forencrypt".encode()).hexdigest()
+    data = f"{path}-36cd479b6b5-{text}-36cd479b6b5-{dig}".encode()
+    pad = 16 - len(data) % 16
+    return {"params": AES.new(_EAPI_KEY, AES.MODE_ECB).encrypt(data + bytes([pad]) * pad).hex().upper()}
+
+
+def _device_id():
+    f = HOME / "device.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))["deviceId"]
+    except Exception:
+        d = "".join(random.choice("0123456789ABCDEF") for _ in range(32))
+        HOME.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"deviceId": d}), encoding="utf-8")
+        return d
+
+
+def _eapi(path, obj):
+    """POST to the desktop client's eapi; `path` like /api/login/qrcode/unikey."""
+    dev = _device_id()
+    h = {"os": "pc", "appver": _PC_APPVER, "osver": "Microsoft-Windows-10-Professional-build-19045-64bit",
+         "deviceId": dev, "sDeviceId": dev, "versioncode": "140", "buildver": str(int(time.time())),
+         "resolution": "1920x1080", "channel": "netease",
+         "requestId": f"{int(time.time() * 1000)}_{random.randint(0, 9999):04d}"}
+    s = _load_session()
+    h["__csrf"] = s.cookies.get("__csrf") or ""
+    if s.cookies.get("MUSIC_U"):
+        h["MUSIC_U"] = s.cookies.get("MUSIC_U")
+    r = s.post("https://interface.music.163.com/eapi" + path[4:],
+               data=_eapi_form(path, {**obj, "header": json.dumps(h), "e_r": False}),
+               headers={"User-Agent": _PC_UA, "Cookie": "; ".join(f"{k}={v}" for k, v in h.items())},
+               timeout=15)
+    return r.json()
+
+
+_login = {"key": None, "state": None}
+
+
+def _poll_login(key):
+    end = time.time() + 300
+    while time.time() < end and _login["key"] == key:
+        try:
+            code = _eapi("/api/login/qrcode/client/login", {"key": key, "type": 3}).get("code")
+            if code == 802:
+                _login["state"] = "scanned"
+            elif code == 800:
+                _login["state"] = "expired"
+                return
+            elif code == 803:
+                _save_session(_load_session())
+                _me_cache.clear()
+                _login["state"] = "signed_in"
+                log("signed in by QR")
+                return
+            elif code != 801:
+                _login["state"] = f"refused ({code})"
+                log(f"qr poll: code {code}")
+                return
+        except Exception as e:
+            log(f"qr poll: {e!r}")
+        time.sleep(2.5)
+    if _login["key"] == key and _login["state"] != "signed_in":
+        _login["state"] = "expired"
+
+
+def _new_qr():
+    """Start a QR sign-in; returns the PNG bytes. A background thread waits for the scan."""
+    j = _eapi("/api/login/qrcode/unikey", {"type": 3})
+    if j.get("code") != 200 or not j.get("unikey"):
+        raise NcmError("NCM_REJECTED", f"{j.get('code')} {j.get('message') or ''}".strip())
+    key = j["unikey"]
+    _login.update(key=key, state="waiting")
+    threading.Thread(target=_poll_login, args=(key,), daemon=True).start()
+    url = f"{BASE}/login?codekey={key}&chainId=v1_{_device_id()}_pc_login_{int(time.time() * 1000)}"
+    buf = io.BytesIO()
+    qrcode.make(url, box_size=8, border=2).save(buf, format="PNG")
+    png = buf.getvalue()
+    # a short-lived page showing the same QR, for clients that don't display images
+    _login["page"] = (secrets.token_urlsafe(16), png, time.time() + 300)
+    return png
+
+
+@mcp.tool()
+@_coded
+def ncm_login() -> list:
+    """Sign in to NetEase Cloud Music: returns a QR code to show the user, who scans it in the NetEase Cloud Music app and confirms. Valid for about 3 minutes."""
+    png = _new_qr()
+    text = ("Show this QR code to the user. They scan it with the NetEase Cloud Music app and confirm on the phone; "
+            "afterwards ncm_status shows whether sign-in finished.")
+    if "--http" in sys.argv:
+        text += (f" If the image can't be shown, give the user this link to the same QR code (valid 5 minutes): "
+                 f"{PUBLIC_URL}/login/qr?k={_login['page'][0]}")
+    return [Image(data=png, format="png"), text]
+
+
+if "--http" in sys.argv:
+    @mcp.custom_route("/login/qr", methods=["GET"])
+    async def _qr_page(request):
+        from starlette.responses import HTMLResponse
+        page = _login.get("page")
+        ok = page and secrets.compare_digest(request.query_params.get("k", ""), page[0]) and time.time() < page[2]
+        head = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                "<title>网易云音乐登录</title><style>body{font:16px/1.5 -apple-system,'PingFang SC','Microsoft YaHei',"
+                "sans-serif;background:#f5f5f7;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}"
+                ".c{background:#fff;border-radius:14px;box-shadow:0 2px 16px #0001;padding:24px;text-align:center;"
+                "width:min(340px,88vw)}h1{font-size:19px;margin:0 0 8px;color:#c20c0c}img{width:100%;image-rendering:pixelated}"
+                "p{color:#555;margin:8px 0 0}</style><div class=c><h1>NetEase Cloud Music</h1>")
+        if not ok:
+            return HTMLResponse(head + "<p>This QR code has expired. Ask your assistant to sign in again.<br>"
+                                "二维码已过期，请让助手重新生成。</p></div>", status_code=410)
+        if _login.get("state") == "signed_in":
+            return HTMLResponse(head + "<p>Signed in. You can close this page.<br>已登录，可以关掉这个页面了。</p></div>")
+        img = base64.b64encode(page[1]).decode()
+        return HTMLResponse(head + "<meta http-equiv=refresh content=4>"
+                            f"<img src='data:image/png;base64,{img}' alt='QR'>"
+                            "<p>Scan with the NetEase Cloud Music app and confirm.<br>用网易云音乐 App 扫码，并在手机上确认。</p></div>",
+                            headers={"Cache-Control": "no-store"})
+
+
+@mcp.tool()
+@_coded
+def ncm_status() -> dict[str, Any]:
+    """Whether the server can reach NetEase and which account is signed in."""
+    out = {}
+    if _login.get("state") in ("waiting", "scanned", "expired"):
+        out["qrLogin"] = _login["state"]
+    if not _signed_in_cookie():
+        api("search/suggest/web", {"s": "a"})
+        out["signedIn"] = False
+        return out
+    try:
+        me = _me()
+        out.update(signedIn=True, nickname=me["nickname"], userId=me["uid"], vip=me["vip"])
+    except NcmError as e:
+        if e.code != "SIGN_IN_NEEDED":
+            raise
+        out["signedIn"] = False
+    return out
+
+
+@mcp.tool()
+def ncm_troubleshoot(code: str) -> dict[str, Any]:
+    """Explains an error code returned by another NetEase Cloud Music tool."""
+    return HANDBOOK.get(code.strip().upper()) or {"what": "Unknown code.", "codes": sorted(HANDBOOK)}
+
+
+@mcp.tool()
+@_coded
+def ncm_logout() -> dict[str, Any]:
+    """Sign out and forget the saved NetEase session on this server."""
+    global _session
+    try:
+        api("logout", need_login=False)
+    except NcmError:
+        pass
+    with _lock:
+        _session = None
+    try:
+        SESSION_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    _me_cache.clear()
+    return {"signedIn": False}
+
+
+# ─── catalogue (no sign-in needed) ───────────────────────────────────────────
+
+_TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000}
+
+
+@mcp.tool()
+@_coded
+def search(query: str, type: str = "song", limit: int = 10, offset: int = 0) -> dict[str, Any]:
+    """Search NetEase Cloud Music. type: song | album | artist | playlist."""
+    t = _TYPES.get(type)
+    if not t:
+        raise NcmError("NCM_REJECTED", f"type must be one of {', '.join(_TYPES)}")
+    limit = max(1, min(int(limit), 50))
+    r = (api("search/get", {"s": query, "type": t, "limit": limit, "offset": int(offset)}).get("result") or {})
+    if type == "song":
+        ids = [s["id"] for s in r.get("songs") or []]
+        return {"total": r.get("songCount"), "songs": _songs_by_id(ids) if ids else []}
+    if type == "album":
+        return {"total": r.get("albumCount"), "albums": [
+            {"id": a["id"], "name": a.get("name"), "artist": (a.get("artist") or {}).get("name"),
+             "tracks": a.get("size"), "cover": _img(a.get("picUrl")),
+             "published": time.strftime("%Y-%m-%d", time.gmtime(a["publishTime"] / 1000)) if a.get("publishTime") else None}
+            for a in r.get("albums") or []]}
+    if type == "artist":
+        return {"total": r.get("artistCount"), "artists": [
+            {"id": a["id"], "name": a.get("name"), "alias": (a.get("alias") or [None])[0],
+             "albums": a.get("albumSize"), "cover": _img(a.get("picUrl") or a.get("img1v1Url"))}
+            for a in r.get("artists") or []]}
+    return {"total": r.get("playlistCount"), "playlists": [_playlist_head(p) for p in r.get("playlists") or []]}
+
+
+@mcp.tool()
+@_coded
+def get_songs(ids: list[int]) -> dict[str, Any]:
+    """Details for songs by id (name, artists, album, length, cover, whether playable here)."""
+    return {"songs": _songs_by_id(ids)}
+
+
+@mcp.tool()
+@_coded
+def get_lyrics(song_id: int, translation: bool = True) -> dict[str, Any]:
+    """Lyrics of a song as plain lines (timestamps removed); with the Chinese translation when there is one."""
+    j = api("song/lyric", {"id": int(song_id), "lv": -1, "kv": -1, "tv": -1})
+    out = {"id": int(song_id)}
+    if j.get("nolyric") or j.get("pureMusic"):
+        out["instrumental"] = True
+        return out
+    out["lyrics"] = _strip_lrc((j.get("lrc") or {}).get("lyric"))
+    if translation:
+        tr = _strip_lrc((j.get("tlyric") or {}).get("lyric"))
+        if tr:
+            out["translation"] = tr
+    return out
+
+
+def _strip_lrc(text):
+    import re
+    lines = []
+    for ln in (text or "").splitlines():
+        ln = re.sub(r"\[[^\]]*\]", "", ln).strip()
+        if ln.startswith("{") and ln.endswith("}"):
+            try:  # credit lines in JSON form
+                ln = "".join(c.get("tx", "") for c in json.loads(ln).get("c", [])).strip()
+            except Exception:
+                pass
+        if ln:
+            lines.append(ln)
+    return "\n".join(lines)
+
+
+@mcp.tool()
+@_coded
+def get_playlist(playlist_id: int, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+    """A playlist's details and its songs, each with when it was added (limit/offset page through long playlists)."""
+    p = api("v6/playlist/detail", {"id": int(playlist_id), "n": 0, "s": 0}).get("playlist") or {}
+    head = _playlist_head(p)
+    if p.get("description"):
+        head["description"] = p["description"][:500]
+    tracks = p.get("trackIds") or []
+    page = tracks[int(offset):int(offset) + max(1, min(int(limit), 500))]
+    head["songs"] = _with_added(page)
+    if int(offset) + len(page) < len(tracks):
+        head["nextOffset"] = int(offset) + len(page)
+    return head
+
+
+def _when(ms):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000)) if ms else None
+
+
+def _with_added(tracks, key="addedAt"):
+    """Song details for playlist trackIds entries, keeping each entry's added time ('at')."""
+    songs = {s["id"]: s for s in _songs_by_id([t["id"] for t in tracks])} if tracks else {}
+    out = []
+    for t in tracks:
+        if t["id"] in songs:
+            s = songs[t["id"]]
+            if t.get("at"):
+                s[key] = _when(t["at"])
+            out.append(s)
+    return out
+
+
+@mcp.tool()
+@_coded
+def get_album(album_id: int) -> dict[str, Any]:
+    """An album's details and track list."""
+    j = api(f"v1/album/{int(album_id)}")
+    a = j.get("album") or {}
+    return {
+        "id": a.get("id"), "name": a.get("name"), "artist": (a.get("artist") or {}).get("name"),
+        "published": time.strftime("%Y-%m-%d", time.gmtime(a["publishTime"] / 1000)) if a.get("publishTime") else None,
+        "company": a.get("company"), "cover": _img(a.get("picUrl")),
+        "description": (a.get("description") or "")[:500] or None,
+        "songs": [_song(s) for s in j.get("songs") or []],
+    }
+
+
+@mcp.tool()
+@_coded
+def get_artist(artist_id: int) -> dict[str, Any]:
+    """An artist's profile and their 50 most popular songs."""
+    j = api(f"v1/artist/{int(artist_id)}")
+    a = j.get("artist") or {}
+    return {
+        "id": a.get("id"), "name": a.get("name"), "alias": a.get("alias") or None,
+        "albums": a.get("albumSize"), "songsTotal": a.get("musicSize"), "cover": _img(a.get("picUrl")),
+        "brief": (a.get("briefDesc") or "")[:500] or None,
+        "hotSongs": [_song(s) for s in j.get("hotSongs") or []],
+    }
+
+
+@mcp.tool()
+@_coded
+def get_charts() -> dict[str, Any]:
+    """NetEase's official charts (飙升榜, 新歌榜, 热歌榜, 原创榜 …) with their playlist ids for get_playlist."""
+    j = api("toplist")
+    return {"charts": [{"id": t["id"], "name": t.get("name"), "updated": t.get("updateFrequency")}
+                       for t in j.get("list") or []]}
+
+
+# ─── your library (sign-in needed) ───────────────────────────────────────────
+
+@mcp.tool()
+@_coded
+def my_playlists() -> dict[str, Any]:
+    """Your playlists: the ones you made (the first is your liked songs) and the ones you saved."""
+    me = _me()
+    j = api("user/playlist", {"uid": me["uid"], "limit": 1000, "offset": 0, "includeVideo": True}, need_login=True)
+    made, saved = [], []
+    for p in j.get("playlist") or []:
+        ((made if (p.get("creator") or {}).get("userId") == me["uid"] else saved)).append(_playlist_head(p))
+    return {"made": made, "saved": saved}
+
+
+@mcp.tool()
+@_coded
+def liked_songs(limit: int = 100, offset: int = 0, since: str = "") -> dict[str, Any]:
+    """Songs you liked (❤), newest first, each with when you liked it. since: only songs liked on or after this date (YYYY-MM-DD, local time)."""
+    me = _me()
+    j = api("user/playlist", {"uid": me["uid"], "limit": 1, "offset": 0, "includeVideo": False}, need_login=True)
+    liked = next((p for p in j.get("playlist") or [] if p.get("specialType") == 5), None)
+    if not liked:
+        raise NcmError("NCM_REJECTED", "liked-songs playlist not found")
+    tracks = (api("v6/playlist/detail", {"id": liked["id"], "n": 0, "s": 0}, need_login=True).get("playlist") or {}).get("trackIds") or []
+    if since:
+        try:
+            cut = time.mktime(time.strptime(since.strip()[:10], "%Y-%m-%d")) * 1000
+        except ValueError:
+            raise NcmError("NCM_REJECTED", "since must look like 2026-01-31")
+        tracks = [t for t in tracks if (t.get("at") or 0) >= cut]
+    page = tracks[int(offset):int(offset) + max(1, min(int(limit), 500))]
+    out = {"total": len(tracks), "songs": _with_added(page, key="likedAt")}
+    if int(offset) + len(page) < len(tracks):
+        out["nextOffset"] = int(offset) + len(page)
+    return out
+
+
+@mcp.tool()
+@_coded
+def like_song(song_id: int, like: bool = True) -> dict[str, Any]:
+    """Like (❤) a song, or unlike it with like=false."""
+    # The web player's radio/like gets -460 ("risky network") from a script; the desktop client's song/like doesn't.
+    me = _me()
+    j = _eapi("/api/song/like", {"trackId": str(int(song_id)), "userid": str(me["uid"]), "like": "true" if like else "false"})
+    if j.get("code") != 200:
+        log(f"song/like: {j}")
+        if j.get("code") in (-460, -462, 405):
+            raise NcmError("RATE_LIMITED")
+        raise NcmError("NCM_REJECTED", f"{j.get('code')} {j.get('message') or ''}".strip())
+    return {"id": int(song_id), "liked": bool(like)}
+
+
+@mcp.tool()
+@_coded
+def daily_recommendations() -> dict[str, Any]:
+    """Today's personal song recommendations (每日推荐) and recommended playlists."""
+    songs = api("v3/discovery/recommend/songs", need_login=True).get("data") or {}
+    privs = {}
+    out_songs = []
+    for s in songs.get("dailySongs") or []:
+        sg = _song(s, s.get("privilege") or privs.get(s["id"]))
+        reason = next((r.get("reason") for r in songs.get("recommendReasons") or [] if r.get("songId") == s["id"]), None)
+        if reason:
+            sg["reason"] = reason
+        out_songs.append(sg)
+    try:
+        pls = [_playlist_head(p) for p in api("v1/discovery/recommend/resource", need_login=True).get("recommend") or []]
+    except NcmError as e:
+        log(f"recommend playlists: {e}")
+        pls = []
+    return {"songs": out_songs, "playlists": pls}
+
+
+@mcp.tool()
+@_coded
+def create_playlist(name: str, private: bool = False) -> dict[str, Any]:
+    """Create a new playlist in your library."""
+    p = api("playlist/create", {"name": name, "privacy": 10 if private else 0, "type": "NORMAL"}, need_login=True).get("playlist") or {}
+    return _playlist_head(p) if p else {"name": name}
+
+
+@mcp.tool()
+@_coded
+def delete_playlist(playlist_id: int) -> dict[str, Any]:
+    """Delete one of your playlists. Only on the user's explicit request."""
+    api("playlist/remove", {"ids": json.dumps([int(playlist_id)])}, need_login=True)
+    return {"deleted": int(playlist_id)}
+
+
+@mcp.tool()
+@_coded
+def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: list[int] | None = None) -> dict[str, Any]:
+    """Add songs to and/or remove songs from one of your playlists."""
+    done = {"playlistId": int(playlist_id)}
+    for op, ids in (("add", add), ("del", remove)):
+        if ids:
+            j = api("playlist/manipulate/tracks",
+                    {"op": op, "pid": int(playlist_id), "trackIds": json.dumps([int(i) for i in ids]), "imme": "true"},
+                    need_login=True)
+            done["added" if op == "add" else "removed"] = [int(i) for i in ids]
+            if j.get("count") is not None:
+                done["tracks"] = j["count"]
+    return done
+
+
+@mcp.tool()
+@_coded
+def personal_fm() -> dict[str, Any]:
+    """A few songs from your Personal FM (私人漫游) stream; call again for more."""
+    data = api("v1/radio/get", need_login=True).get("data") or []
+    return {"songs": [_song(s, s.get("privilege")) for s in data]}
+
+
+@mcp.tool()
+@_coded
+def recently_played(limit: int = 50) -> dict[str, Any]:
+    """Songs you played recently."""
+    j = api("play-record/song/list", {"limit": max(1, min(int(limit), 300))}, need_login=True)
+    out = []
+    for r in (j.get("data") or {}).get("list") or []:
+        s = _song(r.get("data") or {})
+        if r.get("playTime"):
+            s["playedAt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["playTime"] / 1000))
+        out.append(s)
+    return {"songs": out}
+
+
+# ─── entry ───────────────────────────────────────────────────────────────────
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("command", nargs="?", choices=["set-password", "setup-link", "add-key", "revoke-all"],
+                    help="set-password: password for the OAuth sign-in page; setup-link: print a one-time link (15 min) to set that password from a browser; add-key NAME: print a new API key "
+                         "for clients without OAuth; revoke-all: sign out every client and delete all keys")
+    ap.add_argument("name", nargs="?", default="client", help="name for add-key")
+    ap.add_argument("--http", action="store_true", help="serve Streamable HTTP on 127.0.0.1 instead of stdio")
+    ap.add_argument("--no-auth", action="store_true", help="with --http: no OAuth (only for local use, never behind a tunnel)")
+    args = ap.parse_args()
+    if args.command:
+        import ncm_auth
+        store = ncm_auth.Store(HOME / "auth.json")
+        if args.command == "set-password":
+            pw = getpass.getpass("New server password (12+ characters): ")
+            if len(pw) < 12:
+                sys.exit("Too short: use at least 12 characters.")
+            if getpass.getpass("Again: ") != pw:
+                sys.exit("The two entries differ.")
+            store.set_password(pw)
+            print("Password set. Every client signed in before has to sign in again.")
+        elif args.command == "setup-link":
+            if store.has_password():
+                sys.exit("A password is already set (use set-password to change it).")
+            print(f"{PUBLIC_URL}/oauth/setup?t={store.new_setup()}")
+            print("One-time link, valid for 15 minutes; the server must be running in --http mode.")
+        elif args.command == "add-key":
+            print("API key (shown once; send it as 'Authorization: Bearer <key>'):")
+            print(store.add_key(args.name))
+        else:
+            store.revoke_all()
+            print("All clients signed out and all API keys deleted.")
+        return
+    if _provider and not _provider.s.has_password():
+        print("Note: no password set yet, so OAuth sign-in will be refused. Run: set-password", file=sys.stderr)
+    log("start " + ("http" + (" (no auth)" if args.no_auth else f" (oauth, issuer {PUBLIC_URL})") if args.http else "stdio"))
+    mcp.run("streamable-http" if args.http else "stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,19 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+*.log
+*-log.txt
+*.png
+*.jpg
+*.tmp
+session.json
+device.json
+auth.json
+connector-path.txt
+
+# local-only files of the maintainer's own setup
+CLAUDE.md
+notes.md
+*.vbs
