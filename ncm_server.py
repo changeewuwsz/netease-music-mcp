@@ -270,7 +270,7 @@ def _song(s, priv=None):
     fee = s.get("fee")
     if fee in (1, 4):
         out["vip"] = True
-    p = priv or s.get("privilege")
+    p = priv  # only from the desktop client's API: the web API marks many songs unplayable from outside China
     if p is not None and (p.get("st", 0) < 0 or p.get("pl", 1) == 0) and p.get("cs") is not True:
         out["playable"] = False
     return out
@@ -283,15 +283,40 @@ def _mmss(ms):
     return f"{sec // 60}:{sec % 60:02d}"
 
 
-def _songs_by_id(ids):
-    ids = [int(i) for i in ids]
-    out = []
+def _client_detail(ids):
+    """Song details and privileges as the desktop client sees them (eapi). The web player's API (weapi)
+    applies stricter rules to IPs outside mainland China and marks songs unplayable that the apps play fine."""
+    songs, privs = {}, {}
     for i in range(0, len(ids), 500):
         chunk = ids[i:i + 500]
-        j = api("v3/song/detail", {"c": json.dumps([{"id": x} for x in chunk])})
-        privs = {p["id"]: p for p in j.get("privileges") or []}
-        found = {s["id"]: s for s in j.get("songs") or []}
-        out += [_song(found[x], privs.get(x)) for x in chunk if x in found]
+        j = _eapi("/api/v3/song/detail", {"c": json.dumps([{"id": x} for x in chunk])})
+        if j.get("code") != 200:
+            log(f"eapi song/detail: {str(j)[:200]}")
+            if j.get("code") in (-460, -462, 405):
+                raise NcmError("RATE_LIMITED")
+            raise NcmError("NCM_REJECTED", f"{j.get('code')} {j.get('message') or ''}".strip())
+        songs.update({x["id"]: x for x in j.get("songs") or []})
+        privs.update({x["id"]: x for x in j.get("privileges") or []})
+    return songs, privs
+
+
+def _songs_by_id(ids):
+    ids = [int(i) for i in ids]
+    songs, privs = _client_detail(ids)
+    if not _signed_in_cookie():
+        privs = {}  # a guest may play nothing at all; that says nothing about the song
+    return [_song(songs[x], privs.get(x)) for x in ids if x in songs]
+
+
+def _mark_playable(out):
+    """Set playable=False on songs (already shaped by _song) that the client says can't be played."""
+    ids = [x["id"] for x in out]
+    if ids and _signed_in_cookie():
+        _, privs = _client_detail(ids)
+        for x in out:
+            x.pop("playable", None)
+            if x["id"] in privs and _song({"id": x["id"]}, privs[x["id"]]).get("playable") is False:
+                x["playable"] = False
     return out
 
 
@@ -620,7 +645,7 @@ def get_album(album_id: int) -> dict[str, Any]:
         "published": time.strftime("%Y-%m-%d", time.gmtime(a["publishTime"] / 1000)) if a.get("publishTime") else None,
         "company": a.get("company"), "cover": _img(a.get("picUrl")),
         "description": (a.get("description") or "")[:500] or None,
-        "songs": [_song(s) for s in j.get("songs") or []],
+        "songs": _mark_playable([_song(s) for s in j.get("songs") or []]),
     }
 
 
@@ -634,7 +659,7 @@ def get_artist(artist_id: int) -> dict[str, Any]:
         "id": a.get("id"), "name": a.get("name"), "alias": a.get("alias") or None,
         "albums": a.get("albumSize"), "songsTotal": a.get("musicSize"), "cover": _img(a.get("picUrl")),
         "brief": (a.get("briefDesc") or "")[:500] or None,
-        "hotSongs": [_song(s) for s in j.get("hotSongs") or []],
+        "hotSongs": _mark_playable([_song(s) for s in j.get("hotSongs") or []]),
     }
 
 
@@ -704,10 +729,9 @@ def like_song(song_id: int, like: bool = True) -> dict[str, Any]:
 def daily_recommendations() -> dict[str, Any]:
     """Today's personal song recommendations (每日推荐) and recommended playlists."""
     songs = api("v3/discovery/recommend/songs", need_login=True).get("data") or {}
-    privs = {}
     out_songs = []
     for s in songs.get("dailySongs") or []:
-        sg = _song(s, s.get("privilege") or privs.get(s["id"]))
+        sg = _song(s)
         reason = next((r.get("reason") for r in songs.get("recommendReasons") or [] if r.get("songId") == s["id"]), None)
         if reason:
             sg["reason"] = reason
@@ -717,7 +741,7 @@ def daily_recommendations() -> dict[str, Any]:
     except NcmError as e:
         log(f"recommend playlists: {e}")
         pls = []
-    return {"songs": out_songs, "playlists": pls}
+    return {"songs": _mark_playable(out_songs), "playlists": pls}
 
 
 @mcp.tool()
@@ -757,21 +781,22 @@ def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: 
 def personal_fm() -> dict[str, Any]:
     """A few songs from your Personal FM (私人漫游) stream; call again for more."""
     data = api("v1/radio/get", need_login=True).get("data") or []
-    return {"songs": [_song(s, s.get("privilege")) for s in data]}
+    return {"songs": _mark_playable([_song(s) for s in data])}
 
 
 @mcp.tool()
 @_coded
 def recently_played(limit: int = 50) -> dict[str, Any]:
     """Songs you played recently."""
-    j = api("play-record/song/list", {"limit": max(1, min(int(limit), 300))}, need_login=True)
+    limit = max(1, min(int(limit), 300))
+    j = api("play-record/song/list", {"limit": limit}, need_login=True)
     out = []
-    for r in (j.get("data") or {}).get("list") or []:
+    for r in ((j.get("data") or {}).get("list") or [])[:limit]:
         s = _song(r.get("data") or {})
         if r.get("playTime"):
             s["playedAt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["playTime"] / 1000))
         out.append(s)
-    return {"songs": out}
+    return {"songs": _mark_playable(out)}
 
 
 # ─── entry ───────────────────────────────────────────────────────────────────

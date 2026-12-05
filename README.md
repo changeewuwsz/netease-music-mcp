@@ -104,8 +104,9 @@ Then add `https://your-host.example/mcp` as a connector in your client and sign 
 
 ## Notes · 说明
 
-- Outside mainland China many songs are greyed out by licensing; results mark them `"playable": false`.
-  在中国大陆以外，很多歌因为版权是灰色的，结果里会标 `"playable": false`。
+- When signed in, songs your account can't play (e.g. no license on NetEase at all) are marked
+  `"playable": false`, judged the way the NetEase apps judge it. 登录后，你的账号放不了的歌会标
+  `"playable": false`，判断方式和网易云 App 一致。
 - NetEase's anti-abuse checks are strict. Sign-in and liking use the desktop client's API because the
   web ones get blocked from scripts. Avoid hammering the tools.
   网易云风控较严；登录和红心走电脑客户端的接口。不要短时间大量调用。
