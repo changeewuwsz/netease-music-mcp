@@ -744,6 +744,79 @@ def get_charts() -> dict[str, Any]:
                        for t in j.get("list") or []]}
 
 
+_SHORT_HOSTS = {"163cn.tv", "163cn.link"}
+
+
+def _is_music_host(host):
+    return host == "music.163.com" or host.endswith(".music.163.com")
+
+
+_KINDS = ("song", "playlist", "album", "artist", "djradio", "program", "dj", "mv", "video", "user", "event")
+
+
+def _link_target(text):
+    """(kind, id) from a NetEase link, a short share link (163cn.tv …) or a whole share text."""
+    import re
+    from urllib.parse import urlsplit, parse_qs
+    m = re.search(r"https?://[^\s　-〿＀-￯<>\"']+", text or "")
+    if not m:
+        raise NcmError("NCM_REJECTED", "no link found")
+    url = m.group(0)
+    # Only NetEase's own short-link hosts are ever requested; every other host is refused without being
+    # contacted, and each redirect is checked before it is followed.
+    for _ in range(4):
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if _is_music_host(host):
+            break
+        plain_https = parts.scheme == "https" and parts.port in (None, 443) and not (parts.username or parts.password)
+        if host not in _SHORT_HOSTS or not plain_https:
+            raise NcmError("NCM_REJECTED", "not a NetEase Cloud Music link")
+        _wait_turn()
+        r = requests.get(url, allow_redirects=False, timeout=15, headers={"User-Agent": UA})
+        nxt = r.headers.get("Location")
+        if r.status_code not in (301, 302, 303, 307, 308) or not nxt:
+            raise NcmError("NCM_REJECTED", "not a NetEase Cloud Music link")
+        url = requests.compat.urljoin(url, nxt)
+    parts = urlsplit(url)
+    if not _is_music_host((parts.hostname or "").lower()):
+        raise NcmError("NCM_REJECTED", "not a NetEase Cloud Music link")
+    # music.163.com/#/song?id=1, /m/song?id=1, /song?id=1, /song/1/ …
+    route = parts.fragment or ""
+    path = (route.split("?")[0] if route.startswith("/") else "") or parts.path
+    query = parse_qs(route.split("?", 1)[1] if "?" in route else parts.query)
+    segs = [x for x in path.split("/") if x]
+    kind = next((x for x in segs if x in _KINDS), None)
+    if not kind:
+        raise NcmError("NCM_REJECTED", "not a NetEase Cloud Music link")
+    ident = (query.get("id") or [None])[0]
+    if not ident:
+        after = segs[segs.index(kind) + 1:]
+        ident = next((x for x in after if x.isdigit()), None)
+    if not ident or not str(ident).isdigit():
+        raise NcmError("NCM_REJECTED", f"no id in the {kind} link")
+    return kind, int(ident)
+
+
+@mcp.tool()
+@_coded
+def open_link(link: str) -> dict[str, Any]:
+    """Open a NetEase Cloud Music link — song, playlist, album or artist; full or short (163cn.tv), or the whole share text."""
+    kind, ident = _link_target(link)
+    if kind == "song":
+        found = _songs_by_id([ident])
+        if not found:
+            raise NcmError("NCM_REJECTED", "song not found")
+        return {"type": "song", **found[0]}
+    if kind == "playlist":
+        return {"type": "playlist", **get_playlist(ident)}
+    if kind == "album":
+        return {"type": "album", **get_album(ident)}
+    if kind == "artist":
+        return {"type": "artist", **get_artist(ident)}
+    raise NcmError("NCM_REJECTED", f"{kind} links are not supported")
+
+
 # ─── your library (sign-in needed) ───────────────────────────────────────────
 
 @mcp.tool()
