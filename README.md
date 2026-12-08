@@ -55,8 +55,8 @@ Cloud Music app — your password never touches the server.
 | `play_ranking` | Most-played songs, last week or all time · 听歌排行（最近一周 / 所有时间） |
 | `daily_recommendations`, `personal_fm` | 每日推荐、私人漫游 |
 | `like_song` | Like / unlike · 红心 / 取消红心 |
-| `create_playlist` | Create a playlist with its songs in order and a description, in one go · 一次建好歌单（歌曲、顺序、简介） |
-| `update_playlist`, `edit_playlist_songs`, `delete_playlist` | Rename, describe, add / remove / reorder songs, delete — each returns what it was before · 改名、改简介、加删歌、调顺序、删歌单（都会返回改之前的样子） |
+| `create_playlist` | Create a playlist with its songs in order, a description and up to 3 tags, in one go · 一次建好歌单（歌曲、顺序、简介、最多 3 个标签） |
+| `update_playlist`, `edit_playlist_songs`, `delete_playlist` | Rename, describe, tag, add / remove / reorder songs, delete — each returns what it was before · 改名、改简介、改标签、加删歌、调顺序、删歌单（都会返回改之前的样子） |
 | `restore_playlist` | Bring back playlists you deleted · 恢复删掉的歌单 |
 | `ncm_troubleshoot` | Explains an error code · 解释错误代码 |
 

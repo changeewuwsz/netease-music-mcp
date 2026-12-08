@@ -31,6 +31,21 @@ def _count(default_max, what):
 _Offset = Annotated[int, Field(description="How many to skip (for paging); use nextOffset from the previous result",
                                json_schema_extra={"minimum": 0})]
 
+
+# NetEase's playlist tags as the app lists them (the web catalogue lacks 小语种, 另类/独立, 音乐剧 and 性感). A tag
+# outside this list makes NetEase silently drop all of a playlist's tags, so only these are accepted.
+_TAG_NAMES = (
+    "华语", "欧美", "日语", "韩语", "粤语", "小语种",
+    "流行", "摇滚", "民谣", "电子", "舞曲", "说唱", "轻音乐", "爵士", "乡村", "R&B/Soul", "古典", "民族", "英伦",
+    "金属", "朋克", "蓝调", "雷鬼", "世界音乐", "拉丁", "另类/独立", "New Age", "古风", "后摇", "Bossa Nova", "音乐剧",
+    "清晨", "夜晚", "学习", "工作", "午休", "下午茶", "地铁", "驾车", "运动", "旅行", "散步", "酒吧",
+    "怀旧", "清新", "浪漫", "性感", "伤感", "治愈", "放松", "孤独", "感动", "兴奋", "快乐", "安静", "思念",
+    "综艺", "影视原声", "ACG", "儿童", "校园", "游戏", "70后", "80后", "90后", "00后", "网络歌曲", "KTV", "经典",
+    "翻唱", "吉他", "钢琴", "器乐", "榜单",
+)
+_Tag = Literal[_TAG_NAMES]
+_Tags = Annotated[list[_Tag] | None, Field(description="Up to 3 playlist tags", max_length=3)]
+
 import qrcode
 import requests
 from Crypto.Cipher import AES
@@ -409,6 +424,8 @@ def _playlist_head(p):
         out["private"] = True
     if p.get("specialType") == 5:
         out["likedSongs"] = True
+    if p.get("tags"):
+        out["tags"] = p["tags"]
     return out
 
 
@@ -938,7 +955,7 @@ def daily_recommendations() -> dict[str, Any]:
 def _playlist_state(pid):
     """Name, description and track order of a playlist, read fresh from NetEase."""
     p = api("v6/playlist/detail", {"id": int(pid), "n": 0, "s": 0}, need_login=True).get("playlist") or {}
-    return {"name": p.get("name"), "description": p.get("description") or "",
+    return {"name": p.get("name"), "description": p.get("description") or "", "tags": p.get("tags") or [],
             "order": [t["id"] for t in p.get("trackIds") or []]}
 
 
@@ -959,7 +976,8 @@ def _unique(ids):
 
 @mcp.tool()
 @_coded
-def create_playlist(name: str, song_ids: list[int] | None = None, description: str = "", private: bool = False) -> dict[str, Any]:
+def create_playlist(name: str, song_ids: list[int] | None = None, description: str = "", private: bool = False,
+                    tags: _Tags = None) -> dict[str, Any]:
     """Create a playlist in your library, optionally filled in one go: songs in the given order and a description."""
     p = api("playlist/create", {"name": name, "privacy": 10 if private else 0, "type": "NORMAL"}, need_login=True).get("playlist") or {}
     if not p.get("id"):
@@ -983,6 +1001,9 @@ def create_playlist(name: str, song_ids: list[int] | None = None, description: s
         if description:
             step = "description"
             api("playlist/desc/update", {"id": pid, "desc": description}, need_login=True)
+        if tags:
+            step = "tags"
+            api("playlist/tags/update", {"id": pid, "tags": ";".join(tags)}, need_login=True)
         step = "check"
         st = _playlist_state(pid)
     except NcmError as e:
@@ -997,6 +1018,8 @@ def create_playlist(name: str, song_ids: list[int] | None = None, description: s
         out["orderMismatch"] = True
     if description and st["description"] != description:
         out["descriptionMismatch"] = True
+    if st["tags"]:
+        out["tags"] = st["tags"]
     if private:
         out["private"] = True
     return out
@@ -1004,17 +1027,20 @@ def create_playlist(name: str, song_ids: list[int] | None = None, description: s
 
 @mcp.tool()
 @_coded
-def update_playlist(playlist_id: int, name: str | None = None, description: str | None = None) -> dict[str, Any]:
-    """Rename one of your playlists and/or change its description."""
+def update_playlist(playlist_id: int, name: str | None = None, description: str | None = None,
+                    tags: _Tags = None) -> dict[str, Any]:
+    """Rename one of your playlists, change its description and/or its tags (tags=[] removes them)."""
     before = _playlist_state(playlist_id)
     if name is not None and name != before["name"]:
         api("playlist/update/name", {"id": int(playlist_id), "name": name}, need_login=True)
     if description is not None and description != before["description"]:
         api("playlist/desc/update", {"id": int(playlist_id), "desc": description}, need_login=True)
+    if tags is not None and list(tags) != before["tags"]:
+        api("playlist/tags/update", {"id": int(playlist_id), "tags": ";".join(tags)}, need_login=True)
     after = _playlist_state(playlist_id)
+    keys = ("name", "description", "tags")
     return {"playlistId": int(playlist_id),
-            "before": {"name": before["name"], "description": before["description"]},
-            "now": {"name": after["name"], "description": after["description"]}}
+            "before": {k: before[k] for k in keys}, "now": {k: after[k] for k in keys}}
 
 
 @mcp.tool()
