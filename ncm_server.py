@@ -98,6 +98,22 @@ mcp = FastMCP(
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False), **_auth_kwargs, **_icon_kwargs,
 )
 
+
+def _tool(fn):
+    """Register fn as a tool whose dict result reaches clients as one-line JSON text (plus the same dict as
+    structured content). fn itself stays a plain function, so tools can call each other."""
+    from mcp.types import CallToolResult, TextContent
+
+    @functools.wraps(fn)
+    def as_tool(*a, **k):
+        out = fn(*a, **k)
+        if not isinstance(out, dict):
+            return out
+        text = json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)
+        return CallToolResult(content=[TextContent(type="text", text=text)], structuredContent=out)
+    mcp.tool()(as_tool)
+    return fn
+
 if _icon_kwargs and "--http" in sys.argv:
     @mcp.custom_route(f"/icon{_ICON_FILE.suffix.lower()}", methods=["GET"])
     async def _icon(request):
@@ -326,10 +342,6 @@ def api(path, obj=None, need_login=False):
 
 # ─── shaping ─────────────────────────────────────────────────────────────────
 
-def _img(url, size=300):
-    return f"{url}?param={size}y{size}" if url else None
-
-
 def _song(s, priv=None):
     """One compact song from either song/detail ('ar','al','dt') or search/get ('artists','album','duration')."""
     ar = s.get("ar") or s.get("artists") or []
@@ -344,8 +356,6 @@ def _song(s, priv=None):
     }
     if s.get("alia") or s.get("alias"):
         out["alias"] = (s.get("alia") or s.get("alias"))[0]
-    if al.get("picUrl"):
-        out["cover"] = _img(al["picUrl"])
     fee = s.get("fee")
     if fee in (1, 4):
         out["vip"] = True
@@ -441,8 +451,6 @@ def _playlist_head(p):
         "id": p["id"], "name": p.get("name"), "tracks": p.get("trackCount"),
         "creator": (p.get("creator") or {}).get("nickname"),
     }
-    if p.get("coverImgUrl") or p.get("picUrl"):
-        out["cover"] = _img(p.get("coverImgUrl") or p.get("picUrl"))
     if p.get("playCount"):
         out["plays"] = p["playCount"]
     if p.get("privacy") == 10:
@@ -571,7 +579,7 @@ def _new_qr():
     return png
 
 
-@mcp.tool()
+@_tool
 @_coded
 def ncm_login() -> list:
     """Sign in to NetEase Cloud Music: returns a QR code to show the user, who scans it in the NetEase Cloud Music app and confirms. Valid for about 3 minutes."""
@@ -608,7 +616,7 @@ if "--http" in sys.argv:
                             headers={"Cache-Control": "no-store"})
 
 
-@mcp.tool()
+@_tool
 @_coded
 def ncm_status() -> dict[str, Any]:
     """Whether the server can reach NetEase and which account is signed in."""
@@ -629,13 +637,13 @@ def ncm_status() -> dict[str, Any]:
     return out
 
 
-@mcp.tool()
+@_tool
 def ncm_troubleshoot(code: str) -> dict[str, Any]:
     """Explains an error code returned by another NetEase Cloud Music tool."""
     return HANDBOOK.get(code.strip().upper()) or {"what": "Unknown code.", "codes": sorted(HANDBOOK)}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def ncm_logout() -> dict[str, Any]:
     """Sign out and forget the saved NetEase session on this server."""
@@ -660,7 +668,7 @@ def ncm_logout() -> dict[str, Any]:
 _TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000, "lyric": 1006}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def search(query: str = "", queries: Annotated[list[str] | None, Field(
                description="Several searches at once, e.g. one song title per entry (up to 30)",
@@ -686,7 +694,7 @@ def search(query: str = "", queries: Annotated[list[str] | None, Field(
 
 
 def _search_raw(q, t, n, offset):
-    """The desktop client's search: one request per query, songs come with cover and privilege."""
+    """The desktop client's search: one request per query, songs come with their privilege."""
     j = _eapi("/api/cloudsearch/pc", {"s": q, "type": t, "limit": n, "offset": offset, "total": True})
     code = j.get("code")
     if code == 200:
@@ -711,25 +719,25 @@ def _search_result(type, r):
     if type == "album":
         return {"total": r.get("albumCount"), "albums": [
             {"id": a["id"], "name": a.get("name"), "artist": (a.get("artist") or {}).get("name"),
-             "tracks": a.get("size"), "cover": _img(a.get("picUrl")),
+             "tracks": a.get("size"),
              "published": time.strftime("%Y-%m-%d", time.gmtime(a["publishTime"] / 1000)) if a.get("publishTime") else None}
             for a in r.get("albums") or []]}
     if type == "artist":
         return {"total": r.get("artistCount"), "artists": [
             {"id": a["id"], "name": a.get("name"), "alias": (a.get("alias") or [None])[0],
-             "albums": a.get("albumSize"), "cover": _img(a.get("picUrl") or a.get("img1v1Url"))}
+             "albums": a.get("albumSize")}
             for a in r.get("artists") or []]}
     return {"total": r.get("playlistCount"), "playlists": [_playlist_head(p) for p in r.get("playlists") or []]}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_songs(ids: list[int]) -> dict[str, Any]:
-    """Details for songs by id (name, artists, album, length, cover, whether playable here)."""
+    """Details for songs by id (name, artists, album, length, whether playable here)."""
     return {"songs": _songs_by_id(ids)}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_lyrics(song_id: int, translation: bool = True) -> dict[str, Any]:
     """Lyrics of a song, with the Chinese translation when there is one."""
@@ -761,7 +769,7 @@ def _strip_lrc(text):
     return "\n".join(lines)
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_playlist(playlist_id: int, limit: _count(500, "How many songs") = 100, offset: _Offset = 0,
                  find: Annotated[str, Field(description="Only songs whose title, artist or album contain these words")] = "") -> dict[str, Any]:
@@ -798,7 +806,7 @@ def _with_added(tracks, key="addedAt"):
     return out
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_album(album_id: int) -> dict[str, Any]:
     """An album's details and track list."""
@@ -807,13 +815,13 @@ def get_album(album_id: int) -> dict[str, Any]:
     return {
         "id": a.get("id"), "name": a.get("name"), "artist": (a.get("artist") or {}).get("name"),
         "published": time.strftime("%Y-%m-%d", time.gmtime(a["publishTime"] / 1000)) if a.get("publishTime") else None,
-        "company": a.get("company"), "cover": _img(a.get("picUrl")),
+        "company": a.get("company"),
         "description": (a.get("description") or "")[:500] or None,
         "songs": _mark_playable([_song(s) for s in j.get("songs") or []]),
     }
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_artist(artist_id: int) -> dict[str, Any]:
     """An artist's profile and their 50 most popular songs."""
@@ -821,19 +829,83 @@ def get_artist(artist_id: int) -> dict[str, Any]:
     a = j.get("artist") or {}
     return {
         "id": a.get("id"), "name": a.get("name"), "alias": a.get("alias") or None,
-        "albums": a.get("albumSize"), "songsTotal": a.get("musicSize"), "cover": _img(a.get("picUrl")),
+        "albums": a.get("albumSize"), "songsTotal": a.get("musicSize"),
         "brief": (a.get("briefDesc") or "")[:500] or None,
         "hotSongs": _mark_playable([_song(s) for s in j.get("hotSongs") or []]),
     }
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_charts() -> dict[str, Any]:
     """NetEase's official charts (飙升榜, 新歌榜, 热歌榜, 原创榜 …) with their playlist ids for get_playlist."""
     j = api("toplist")
     return {"charts": [{"id": t["id"], "name": t.get("name"), "updated": t.get("updateFrequency")}
                        for t in j.get("list") or []]}
+
+
+def _cover_urls(ids, of):
+    """[(id, name, picture url or None)] for songs (their album's cover), albums, playlists or artists."""
+    if of == "song":
+        songs, _ = _client_detail(ids)
+        return [(i, (songs.get(i) or {}).get("name"), ((songs.get(i) or {}).get("al") or {}).get("picUrl")) for i in ids]
+    out = []
+    for i in ids:
+        if of == "album":
+            a = api(f"v1/album/{i}").get("album") or {}
+            out.append((i, a.get("name"), a.get("picUrl")))
+        elif of == "playlist":
+            p = api("v6/playlist/detail", {"id": i, "n": 0, "s": 0}).get("playlist") or {}
+            out.append((i, p.get("name"), p.get("coverImgUrl")))
+        else:
+            a = api(f"v1/artist/{i}").get("artist") or {}
+            out.append((i, a.get("name"), a.get("picUrl")))
+    return out
+
+
+def _fetch_picture(url, size):
+    """A picture from NetEase's image servers only."""
+    from urllib.parse import urlsplit
+    url = "https://" + url.split("://", 1)[-1]
+    host = (urlsplit(url).hostname or "").lower()
+    if not host.endswith(".music.126.net"):
+        return None
+    _wait_turn()
+    r = requests.get(f"{url}?param={size}y{size}", timeout=15, headers={"User-Agent": UA})
+    kind = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower().replace("image/jpg", "image/jpeg")
+    if r.status_code != 200 or kind not in ("image/jpeg", "image/png", "image/webp", "image/gif") or len(r.content) > 3_000_000:
+        log(f"cover {host}: HTTP {r.status_code} {kind} {len(r.content)} bytes")
+        return None
+    return Image(data=r.content, format=kind.split("/")[1])
+
+
+@_tool
+@_coded
+def get_covers(ids: Annotated[list[int], Field(description="Up to 10 ids", json_schema_extra={"maxItems": 10})],
+               of: Literal["song", "album", "playlist", "artist"] = "song",
+               size: _count(1000, "Picture size in pixels") = 300) -> list:
+    """Cover pictures of songs, albums or playlists, or artists' photos, shown as images."""
+    if of not in ("song", "album", "playlist", "artist"):
+        raise NcmError("NCM_REJECTED", "of must be song, album, playlist or artist")
+    ids = list(dict.fromkeys(int(i) for i in ids))[:10]
+    if not ids:
+        raise NcmError("NCM_REJECTED", "give at least one id")
+    px = max(100, min(int(size), 1000))
+    out, seen = [], {}
+    for i, name, url in _cover_urls(ids, of):
+        label = {"id": i, "name": name}
+        if url and url in seen:
+            label["samePictureAs"] = seen[url]   # e.g. two songs from one album
+            out.append(json.dumps(label, ensure_ascii=False, separators=(",", ":")))
+            continue
+        pic = _fetch_picture(url, px) if url else None
+        if not pic:
+            label["picture"] = None
+            out.append(json.dumps(label, ensure_ascii=False, separators=(",", ":")))
+            continue
+        seen[url] = i
+        out += [json.dumps(label, ensure_ascii=False, separators=(",", ":")), pic]
+    return out
 
 
 _THREADS = {"song": "R_SO_4_", "playlist": "A_PL_0_", "album": "R_AL_3_"}
@@ -864,7 +936,7 @@ def _comment(c, parent_id=None):
 _FLOOR_SHOWN = 3
 
 
-@mcp.tool()
+@_tool
 @_coded
 def get_comments(id: int, of: Literal["song", "playlist", "album"] = "song",
                  sort: Literal["recommended", "hot", "latest"] = "recommended",
@@ -964,7 +1036,7 @@ def _link_target(text):
     return kind, int(ident)
 
 
-@mcp.tool()
+@_tool
 @_coded
 def open_link(link: str) -> dict[str, Any]:
     """Open a NetEase Cloud Music link — song, playlist, album or artist; full or short (163cn.tv), or the whole share text."""
@@ -985,7 +1057,7 @@ def open_link(link: str) -> dict[str, Any]:
 
 # ─── your library (sign-in needed) ───────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 @_coded
 def my_playlists() -> dict[str, Any]:
     """Your playlists: the ones you made (the first is your liked songs) and the ones you saved."""
@@ -997,7 +1069,7 @@ def my_playlists() -> dict[str, Any]:
     return {"made": made, "saved": saved}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def liked_songs(limit: _count(500, "How many songs") = 100, offset: _Offset = 0, since: str = "",
                 find: Annotated[str, Field(description="Only songs whose title, artist or album contain these words")] = "") -> dict[str, Any]:
@@ -1023,7 +1095,7 @@ def liked_songs(limit: _count(500, "How many songs") = 100, offset: _Offset = 0,
     return out
 
 
-@mcp.tool()
+@_tool
 @_coded
 def like_song(song_id: int, like: bool = True) -> dict[str, Any]:
     """Like (❤) a song, or unlike it with like=false."""
@@ -1038,7 +1110,7 @@ def like_song(song_id: int, like: bool = True) -> dict[str, Any]:
     return {"id": int(song_id), "liked": bool(like)}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def save_playlist(playlist_id: int, save: bool = True) -> dict[str, Any]:
     """Save (收藏) someone else's playlist to your library, or remove it with save=false."""
@@ -1047,7 +1119,7 @@ def save_playlist(playlist_id: int, save: bool = True) -> dict[str, Any]:
     return {"id": int(playlist_id), "saved": bool(save)}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def follow_artist(artist_id: int, follow: bool = True) -> dict[str, Any]:
     """Follow (关注) an artist, or unfollow with follow=false."""
@@ -1057,7 +1129,7 @@ def follow_artist(artist_id: int, follow: bool = True) -> dict[str, Any]:
     return {"id": int(artist_id), "following": bool(follow)}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def followed_artists(limit: _count(200, "How many artists") = 100, offset: _Offset = 0) -> dict[str, Any]:
     """Artists you follow."""
@@ -1072,7 +1144,7 @@ def followed_artists(limit: _count(200, "How many artists") = 100, offset: _Offs
     return out
 
 
-@mcp.tool()
+@_tool
 @_coded
 def daily_recommendations() -> dict[str, Any]:
     """Today's personal song recommendations (每日推荐) and recommended playlists."""
@@ -1114,7 +1186,7 @@ def _unique(ids):
     return out
 
 
-@mcp.tool()
+@_tool
 @_coded
 def create_playlist(name: str, song_ids: list[int] | None = None, description: str = "", private: bool = False,
                     tags: _Tags = None) -> dict[str, Any]:
@@ -1165,7 +1237,7 @@ def create_playlist(name: str, song_ids: list[int] | None = None, description: s
     return out
 
 
-@mcp.tool()
+@_tool
 @_coded
 def update_playlist(playlist_id: int, name: str | None = None, description: str | None = None,
                     tags: _Tags = None) -> dict[str, Any]:
@@ -1183,7 +1255,7 @@ def update_playlist(playlist_id: int, name: str | None = None, description: str 
             "before": {k: before[k] for k in keys}, "now": {k: after[k] for k in keys}}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def delete_playlist(playlist_id: int) -> dict[str, Any]:
     """Delete one of your playlists. Only on the user's explicit request."""
@@ -1195,7 +1267,7 @@ def delete_playlist(playlist_id: int) -> dict[str, Any]:
 _RESTORE_IN_APP = "In the NetEase Cloud Music app: 我的 → 创建 → ⋯ → 恢复歌单"
 
 
-@mcp.tool()
+@_tool
 @_coded
 def restore_playlist(playlist_ids: list[int] | None = None) -> dict[str, Any]:
     """Restore deleted playlists of yours by id."""
@@ -1217,7 +1289,7 @@ def restore_playlist(playlist_ids: list[int] | None = None) -> dict[str, Any]:
     return out
 
 
-@mcp.tool()
+@_tool
 @_coded
 def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: list[int] | None = None,
                         order: list[int] | None = None) -> dict[str, Any]:
@@ -1249,7 +1321,7 @@ def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: 
     return done
 
 
-@mcp.tool()
+@_tool
 @_coded
 def play_ranking(period: Literal["week", "all"] = "week", limit: _count(100, "How many songs") = 100) -> dict[str, Any]:
     """Your most-played songs: period "week" (the last 7 days) or "all" (all time)."""
@@ -1266,7 +1338,7 @@ def play_ranking(period: Literal["week", "all"] = "week", limit: _count(100, "Ho
     return {"period": period, "songs": _mark_playable(songs)}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def personal_fm() -> dict[str, Any]:
     """A few songs from your Personal FM (私人漫游) stream; call again for more."""
@@ -1274,7 +1346,7 @@ def personal_fm() -> dict[str, Any]:
     return {"songs": _mark_playable([_song(s) for s in data])}
 
 
-@mcp.tool()
+@_tool
 @_coded
 def recently_played(limit: _count(300, "How many songs") = 50) -> dict[str, Any]:
     """Songs you played recently."""

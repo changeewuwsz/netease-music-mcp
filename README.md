@@ -38,7 +38,7 @@ Cloud Music app — your password never touches the server.
   **一行命令安装，本地远程都行。** 本机直接给 Claude Desktop / Claude Code 用；加 `--http` 就能给 claude.ai、
   ChatGPT 或其他 Agent 用，自带 OAuth 保护。Claude 和 ChatGPT 都实测过。
 
-**Not included · 没有的：** playback and downloads, podcasts, playlist covers. 不能播放或下载，没有播客，不能改歌单封面。
+**Not included · 没有的：** playback and downloads, podcasts, changing playlist covers. 不能播放或下载，没有播客，不能改歌单封面。
 
 ## Tools · 工具
 
@@ -49,7 +49,8 @@ Cloud Music app — your password never touches the server.
 | `search` | Songs, albums, artists, playlists — one query or up to 30 at once; or find a song by a line of its lyrics · 搜索歌曲、专辑、歌手、歌单，一次可以搜多首（最多 30）；也能按歌词找歌 |
 | `open_link` | Open any NetEase link — song, playlist, album, artist; full or short (163cn.tv), even the whole share text · 打开网易云链接（歌曲、歌单、专辑、歌手；长短链接都行，整段分享文字也行） |
 | `get_songs`, `get_lyrics` | Song details, lyrics (+ translation) · 歌曲详情、歌词（含翻译） |
-| `get_comments` | Comments on a song, playlist or album — recommended, hot or latest, like the app · 歌曲、歌单、专辑的评论（推荐 / 最热 / 最新，和 App 一样） |
+| `get_covers` | Album covers, playlist covers and artist photos as images · 专辑封面、歌单封面、歌手照片（直接返回图片） |
+| `get_comments` | Comments on a song, playlist or album — recommended, hot or latest, like the app, with the replies under each · 歌曲、歌单、专辑的评论（推荐 / 最热 / 最新，和 App 一样，附带楼中楼回复） |
 | `get_playlist`, `get_album`, `get_artist`, `get_charts` | Catalogue · 歌单、专辑、歌手、排行榜 |
 | `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song · 我的歌单、红心（带红心时间）、最近播放 |
 | `get_playlist` / `liked_songs` with `find` | Search inside a playlist or your liked songs, done on the server · 在歌单或红心里搜歌（服务器上搜好，只把结果交给模型） |
