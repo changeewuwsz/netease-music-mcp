@@ -46,7 +46,7 @@ Cloud Music app — your password never touches the server.
 |---|---|
 | `ncm_login` | QR code to scan in the app · 返回登录二维码 |
 | `ncm_status` / `ncm_logout` | Who is signed in / sign out · 登录状态 / 退出 |
-| `search` | Songs, albums, artists, playlists — one query or up to 30 at once; or find a song by a line of its lyrics · 搜索歌曲、专辑、歌手、歌单，一次可以搜多首（最多 30）；也能按歌词找歌 |
+| `search` | Songs, albums, artists, playlists — one query or up to 30 at once; find a song by a line of its lyrics, or a user by their exact nickname · 搜索歌曲、专辑、歌手、歌单，一次可以搜多首（最多 30）；也能按歌词找歌、按昵称找人 |
 | `open_link` | Open any NetEase link — song, playlist, album, artist; full or short (163cn.tv), even the whole share text · 打开网易云链接（歌曲、歌单、专辑、歌手；长短链接都行，整段分享文字也行） |
 | `get_songs`, `get_lyrics` | Song details, lyrics (+ translation) · 歌曲详情、歌词（含翻译） |
 | `get_covers` | Album covers, playlist covers and artist photos as images · 专辑封面、歌单封面、歌手照片（直接返回图片） |
@@ -59,6 +59,7 @@ Cloud Music app — your password never touches the server.
 | `daily_recommendations`, `personal_fm` | 每日推荐、私人漫游 |
 | `like_song` | Like / unlike · 红心 / 取消红心 |
 | `save_playlist`, `follow_artist`, `followed_artists` | Save others' playlists, follow artists, list who you follow · 收藏别人的歌单、关注歌手、我关注的歌手 |
+| `save_album`, `saved_albums` | Save albums, list your saved albums with when you saved them · 收藏专辑、我收藏的专辑（带收藏时间） |
 | `create_playlist` | Create a playlist with its songs in order, a description and up to 3 tags, in one go · 一次建好歌单（歌曲、顺序、简介、最多 3 个标签） |
 | `update_playlist`, `edit_playlist_songs`, `delete_playlist` | Rename, describe, tag, add / remove / reorder songs, delete — each returns what it was before · 改名、改简介、改标签、加删歌、调顺序、删歌单（都会返回改之前的样子） |
 | `restore_playlist` | Bring back playlists you deleted · 恢复删掉的歌单 |

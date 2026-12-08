@@ -665,7 +665,7 @@ def ncm_logout() -> dict[str, Any]:
 
 # ─── catalogue (no sign-in needed) ───────────────────────────────────────────
 
-_TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000, "lyric": 1006}
+_TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000, "lyric": 1006, "user": 1002}
 
 
 @_tool
@@ -673,8 +673,9 @@ _TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000, "lyric": 1006
 def search(query: str = "", queries: Annotated[list[str] | None, Field(
                description="Several searches at once, e.g. one song title per entry (up to 30)",
                json_schema_extra={"maxItems": 30})] = None,
-           type: Annotated[Literal["song", "album", "artist", "playlist", "lyric"], Field(
-               description='"lyric": songs whose lyrics contain the words, with the matching lines')] = "song",
+           type: Annotated[Literal["song", "album", "artist", "playlist", "lyric", "user"], Field(
+               description='"lyric": songs whose lyrics contain the words, with the matching lines; '
+                           '"user": the one user whose nickname is exactly the query')] = "song",
            limit: _count(50, "How many results for query") = 10,
            per_query: _count(10, "How many results for each entry of queries") = 3,
            offset: _Offset = 0) -> dict[str, Any]:
@@ -686,8 +687,10 @@ def search(query: str = "", queries: Annotated[list[str] | None, Field(
     if not many and not query.strip():
         raise NcmError("NCM_REJECTED", "give query or queries")
     n = max(1, min(int(per_query), 10)) if many else max(1, min(int(limit), 50))
+    if type == "user":   # nicknames are unique: look at the top results and keep only the exact one
+        n, offset = 10, 0
     raws = [(q, _search_raw(q, t, n, 0 if many else int(offset))) for q in (many or [query])]
-    shaped = [_search_result(type, r) for _, r in raws]
+    shaped = [_search_result(type, r, q) for q, r in raws]
     if not many:
         return shaped[0]
     return {"results": [{"query": q, **res} for (q, _), res in zip(raws, shaped)]}
@@ -705,7 +708,9 @@ def _search_raw(q, t, n, offset):
     raise NcmError("NCM_REJECTED", f"{code} {j.get('message') or ''}".strip())
 
 
-def _search_result(type, r):
+def _search_result(type, r, q=""):
+    if type == "user":
+        return {"users": [_person(u) for u in r.get("userprofiles") or [] if u.get("nickname") == q.strip()][:1]}
     if type in ("song", "lyric"):
         signed = _signed_in_cookie()
         songs = []
@@ -1192,6 +1197,30 @@ def save_playlist(playlist_id: int, save: bool = True) -> dict[str, Any]:
     _me()
     api(f"playlist/{'subscribe' if save else 'unsubscribe'}", {"id": int(playlist_id)}, need_login=True)
     return {"id": int(playlist_id), "saved": bool(save)}
+
+
+@_tool
+@_coded
+def save_album(album_id: int, save: bool = True) -> dict[str, Any]:
+    """Save (收藏) an album to your library, or remove it with save=false."""
+    _me()
+    api(f"album/{'sub' if save else 'unsub'}", {"id": int(album_id)}, need_login=True)
+    return {"id": int(album_id), "saved": bool(save)}
+
+
+@_tool
+@_coded
+def saved_albums(limit: _count(100, "How many albums") = 50, offset: _Offset = 0) -> dict[str, Any]:
+    """Albums you saved (收藏), each with when you saved it."""
+    n = max(1, min(int(limit), 100))
+    j = api("album/sublist", {"limit": n, "offset": int(offset), "total": True}, need_login=True)
+    albums = [{"id": a["id"], "name": a.get("name"), "artists": [x.get("name") for x in a.get("artists") or [] if x.get("name")],
+               "tracks": a.get("size"), "savedAt": _when(a.get("subTime"))} for a in j.get("data") or []]
+    out = {"total": j["count"]} if j.get("count") is not None else {}
+    out["albums"] = albums
+    if j.get("hasMore"):
+        out["nextOffset"] = int(offset) + len(albums)
+    return out
 
 
 @_tool
