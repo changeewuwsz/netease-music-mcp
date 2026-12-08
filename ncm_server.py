@@ -840,11 +840,36 @@ _THREADS = {"song": "R_SO_4_", "playlist": "A_PL_0_", "album": "R_AL_3_"}
 _SORTS = {"recommended": 99, "hot": 2, "latest": 3}
 
 
+def _comments_call(path, body):
+    j = _eapi(path, body)
+    code = j.get("code")
+    if code != 200:
+        log(f"{path}: code {code} {j.get('message') or j.get('msg') or ''!r}")
+        if code in (-460, -462, 405, 509):
+            raise NcmError("RATE_LIMITED")
+        raise NcmError("NCM_REJECTED", f"{code} {j.get('message') or ''}".strip())
+    return j.get("data") or {}
+
+
+def _comment(c, parent_id=None):
+    item = {"text": c.get("content") or ("[picture]" if c.get("contentPicUrl") else None),
+            "likes": c.get("likedCount") or 0, "at": _when(c.get("time"))}
+    br = (c.get("beReplied") or [{}])[0]
+    # inside a floor, a reply to the floor's own comment needs no quote; a reply to another reply does
+    if br.get("content") and br.get("beRepliedCommentId") != parent_id:
+        item["replyingTo"] = br["content"]
+    return item
+
+
+_FLOOR_SHOWN = 3
+
+
 @mcp.tool()
 @_coded
 def get_comments(id: int, of: Literal["song", "playlist", "album"] = "song",
                  sort: Literal["recommended", "hot", "latest"] = "recommended",
                  limit: _count(50, "How many comments") = 20,
+                 replies: Annotated[bool, Field(description=f"Include the first {_FLOOR_SHOWN} replies under each comment")] = True,
                  next: Annotated[str, Field(description="The next value from the previous result, for the following page")] = "") -> dict[str, Any]:
     """Comments on a song (or a playlist or album), sorted like the app: recommended, hot or latest."""
     if of not in _THREADS or sort not in _SORTS:
@@ -856,24 +881,29 @@ def get_comments(id: int, of: Literal["song", "playlist", "album"] = "song",
             raise NcmError("NCM_REJECTED", "next must be the value from the previous result")
         page, cursor = int(p), c
     n = max(1, min(int(limit), 50))
-    j = _eapi("/api/v2/resource/comments", {"threadId": f"{_THREADS[of]}{int(id)}", "pageNo": page, "showInner": True,
-                                            "pageSize": n, "cursor": cursor, "sortType": _SORTS[sort]})
-    code = j.get("code")
-    if code != 200:
-        log(f"comments: code {code} {j.get('message') or j.get('msg') or ''!r}")
-        if code in (-460, -462, 405, 509):
-            raise NcmError("RATE_LIMITED")
-        raise NcmError("NCM_REJECTED", f"{code} {j.get('message') or ''}".strip())
-    d = j.get("data") or {}
+    thread = f"{_THREADS[of]}{int(id)}"
+    d = _comments_call("/api/v2/resource/comments", {"threadId": thread, "pageNo": page, "showInner": True,
+                                                     "pageSize": n, "cursor": cursor, "sortType": _SORTS[sort]})
     out = {"id": int(id), "of": of, "total": d.get("totalCount"), "comments": []}
+    expand = bool(replies)
     for c in (d.get("comments") or [])[:n]:
-        item = {"text": c.get("content") or ("[picture]" if c.get("contentPicUrl") else None),
-                "likes": c.get("likedCount") or 0, "at": _when(c.get("time"))}
-        replied = (c.get("beReplied") or [{}])[0].get("content")
-        if replied:
-            item["replyingTo"] = replied
-        if c.get("replyCount"):
-            item["replies"] = c["replyCount"]
+        item = _comment(c)
+        count = c.get("replyCount") or 0
+        shown = []
+        if count and expand:
+            try:
+                f = _comments_call("/api/resource/comment/floor/get", {"parentCommentId": c["commentId"], "threadId": thread,
+                                                                       "time": -1, "limit": _FLOOR_SHOWN})
+                shown = [_comment(x, c["commentId"]) for x in (f.get("comments") or [])[:_FLOOR_SHOWN]]
+            except NcmError as e:
+                log(f"comment floor: {e}")
+                expand = False  # leave the remaining floors unopened rather than keep asking
+        if shown:
+            item["replies"] = shown
+            if count > len(shown):
+                item["moreReplies"] = count - len(shown)
+        elif count:
+            item["replyCount"] = count
         out["comments"].append(item)
     if d.get("hasMore") and d.get("cursor") is not None and out["comments"]:
         out["next"] = f"{page + 1}|{d['cursor']}"
