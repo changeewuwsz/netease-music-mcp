@@ -657,7 +657,7 @@ def ncm_logout() -> dict[str, Any]:
 
 # ─── catalogue (no sign-in needed) ───────────────────────────────────────────
 
-_TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000}
+_TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000, "lyric": 1006}
 
 
 @mcp.tool()
@@ -665,7 +665,8 @@ _TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000}
 def search(query: str = "", queries: Annotated[list[str] | None, Field(
                description="Several searches at once, e.g. one song title per entry (up to 30)",
                json_schema_extra={"maxItems": 30})] = None,
-           type: Literal["song", "album", "artist", "playlist"] = "song",
+           type: Annotated[Literal["song", "album", "artist", "playlist", "lyric"], Field(
+               description='"lyric": songs whose lyrics contain the words, with the matching lines')] = "song",
            limit: _count(50, "How many results for query") = 10,
            per_query: _count(10, "How many results for each entry of queries") = 3,
            offset: _Offset = 0) -> dict[str, Any]:
@@ -697,10 +698,16 @@ def _search_raw(q, t, n, offset):
 
 
 def _search_result(type, r):
-    if type == "song":
+    if type in ("song", "lyric"):
         signed = _signed_in_cookie()
-        return {"total": r.get("songCount"),
-                "songs": [_song(x, x.get("privilege") if signed else None) for x in r.get("songs") or []]}
+        songs = []
+        for x in r.get("songs") or []:
+            sg = _song(x, x.get("privilege") if signed else None)
+            if type == "lyric":
+                hits = [ln.replace("<b>", "").replace("</b>", "").strip() for ln in x.get("lyrics") or [] if "<b>" in ln]
+                sg["matchingLines"] = list(dict.fromkeys(h for h in hits if h))[:3]
+            songs.append(sg)
+        return {"total": r.get("songCount"), "songs": songs}
     if type == "album":
         return {"total": r.get("albumCount"), "albums": [
             {"id": a["id"], "name": a.get("name"), "artist": (a.get("artist") or {}).get("name"),
@@ -829,6 +836,50 @@ def get_charts() -> dict[str, Any]:
                        for t in j.get("list") or []]}
 
 
+_THREADS = {"song": "R_SO_4_", "playlist": "A_PL_0_", "album": "R_AL_3_"}
+_SORTS = {"recommended": 99, "hot": 2, "latest": 3}
+
+
+@mcp.tool()
+@_coded
+def get_comments(id: int, of: Literal["song", "playlist", "album"] = "song",
+                 sort: Literal["recommended", "hot", "latest"] = "recommended",
+                 limit: _count(50, "How many comments") = 20,
+                 next: Annotated[str, Field(description="The next value from the previous result, for the following page")] = "") -> dict[str, Any]:
+    """Comments on a song (or a playlist or album), sorted like the app: recommended, hot or latest."""
+    if of not in _THREADS or sort not in _SORTS:
+        raise NcmError("NCM_REJECTED", "of must be song, playlist or album; sort recommended, hot or latest")
+    page, cursor = 1, "normalHot#0" if sort == "hot" else "0"
+    if next.strip():
+        p, _, c = next.strip().partition("|")
+        if not p.isdigit() or not c:
+            raise NcmError("NCM_REJECTED", "next must be the value from the previous result")
+        page, cursor = int(p), c
+    n = max(1, min(int(limit), 50))
+    j = _eapi("/api/v2/resource/comments", {"threadId": f"{_THREADS[of]}{int(id)}", "pageNo": page, "showInner": True,
+                                            "pageSize": n, "cursor": cursor, "sortType": _SORTS[sort]})
+    code = j.get("code")
+    if code != 200:
+        log(f"comments: code {code} {j.get('message') or j.get('msg') or ''!r}")
+        if code in (-460, -462, 405, 509):
+            raise NcmError("RATE_LIMITED")
+        raise NcmError("NCM_REJECTED", f"{code} {j.get('message') or ''}".strip())
+    d = j.get("data") or {}
+    out = {"id": int(id), "of": of, "total": d.get("totalCount"), "comments": []}
+    for c in (d.get("comments") or [])[:n]:
+        item = {"text": c.get("content") or ("[picture]" if c.get("contentPicUrl") else None),
+                "likes": c.get("likedCount") or 0, "at": _when(c.get("time"))}
+        replied = (c.get("beReplied") or [{}])[0].get("content")
+        if replied:
+            item["replyingTo"] = replied
+        if c.get("replyCount"):
+            item["replies"] = c["replyCount"]
+        out["comments"].append(item)
+    if d.get("hasMore") and d.get("cursor") is not None and out["comments"]:
+        out["next"] = f"{page + 1}|{d['cursor']}"
+    return out
+
+
 _SHORT_HOSTS = {"163cn.tv", "163cn.link"}
 
 
@@ -955,6 +1006,40 @@ def like_song(song_id: int, like: bool = True) -> dict[str, Any]:
             raise NcmError("RATE_LIMITED")
         raise NcmError("NCM_REJECTED", f"{j.get('code')} {j.get('message') or ''}".strip())
     return {"id": int(song_id), "liked": bool(like)}
+
+
+@mcp.tool()
+@_coded
+def save_playlist(playlist_id: int, save: bool = True) -> dict[str, Any]:
+    """Save (收藏) someone else's playlist to your library, or remove it with save=false."""
+    _me()
+    api(f"playlist/{'subscribe' if save else 'unsubscribe'}", {"id": int(playlist_id)}, need_login=True)
+    return {"id": int(playlist_id), "saved": bool(save)}
+
+
+@mcp.tool()
+@_coded
+def follow_artist(artist_id: int, follow: bool = True) -> dict[str, Any]:
+    """Follow (关注) an artist, or unfollow with follow=false."""
+    _me()
+    api(f"artist/{'sub' if follow else 'unsub'}", {"artistId": int(artist_id), "artistIds": json.dumps([int(artist_id)])},
+        need_login=True)
+    return {"id": int(artist_id), "following": bool(follow)}
+
+
+@mcp.tool()
+@_coded
+def followed_artists(limit: _count(200, "How many artists") = 100, offset: _Offset = 0) -> dict[str, Any]:
+    """Artists you follow."""
+    n = max(1, min(int(limit), 200))
+    j = api("artist/sublist", {"limit": n, "offset": int(offset), "total": True}, need_login=True)
+    arts = [{"id": a["id"], "name": a.get("name"), "alias": (a.get("alias") or [None])[0] or a.get("trans") or None,
+             "albums": a.get("albumSize")} for a in j.get("data") or []]
+    out = {"total": j["count"]} if j.get("count") is not None else {}
+    out["artists"] = arts
+    if j.get("hasMore"):
+        out["nextOffset"] = int(offset) + len(arts)
+    return out
 
 
 @mcp.tool()

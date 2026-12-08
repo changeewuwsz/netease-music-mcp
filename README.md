@@ -46,15 +46,17 @@ Cloud Music app — your password never touches the server.
 |---|---|
 | `ncm_login` | QR code to scan in the app · 返回登录二维码 |
 | `ncm_status` / `ncm_logout` | Who is signed in / sign out · 登录状态 / 退出 |
-| `search` | Songs, albums, artists, playlists — one query or up to 30 at once · 搜索歌曲、专辑、歌手、歌单，一次可以搜多首（最多 30） |
+| `search` | Songs, albums, artists, playlists — one query or up to 30 at once; or find a song by a line of its lyrics · 搜索歌曲、专辑、歌手、歌单，一次可以搜多首（最多 30）；也能按歌词找歌 |
 | `open_link` | Open any NetEase link — song, playlist, album, artist; full or short (163cn.tv), even the whole share text · 打开网易云链接（歌曲、歌单、专辑、歌手；长短链接都行，整段分享文字也行） |
 | `get_songs`, `get_lyrics` | Song details, lyrics (+ translation) · 歌曲详情、歌词（含翻译） |
+| `get_comments` | Comments on a song, playlist or album — recommended, hot or latest, like the app · 歌曲、歌单、专辑的评论（推荐 / 最热 / 最新，和 App 一样） |
 | `get_playlist`, `get_album`, `get_artist`, `get_charts` | Catalogue · 歌单、专辑、歌手、排行榜 |
 | `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song · 我的歌单、红心（带红心时间）、最近播放 |
 | `get_playlist` / `liked_songs` with `find` | Search inside a playlist or your liked songs, done on the server · 在歌单或红心里搜歌（服务器上搜好，只把结果交给模型） |
 | `play_ranking` | Most-played songs, last week or all time · 听歌排行（最近一周 / 所有时间） |
 | `daily_recommendations`, `personal_fm` | 每日推荐、私人漫游 |
 | `like_song` | Like / unlike · 红心 / 取消红心 |
+| `save_playlist`, `follow_artist`, `followed_artists` | Save others' playlists, follow artists, list who you follow · 收藏别人的歌单、关注歌手、我关注的歌手 |
 | `create_playlist` | Create a playlist with its songs in order, a description and up to 3 tags, in one go · 一次建好歌单（歌曲、顺序、简介、最多 3 个标签） |
 | `update_playlist`, `edit_playlist_songs`, `delete_playlist` | Rename, describe, tag, add / remove / reorder songs, delete — each returns what it was before · 改名、改简介、改标签、加删歌、调顺序、删歌单（都会返回改之前的样子） |
 | `restore_playlist` | Bring back playlists you deleted · 恢复删掉的歌单 |
