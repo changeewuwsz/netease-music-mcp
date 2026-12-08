@@ -744,36 +744,144 @@ def daily_recommendations() -> dict[str, Any]:
     return {"songs": _mark_playable(out_songs), "playlists": pls}
 
 
+def _playlist_state(pid):
+    """Name, description and track order of a playlist, read fresh from NetEase."""
+    p = api("v6/playlist/detail", {"id": int(pid), "n": 0, "s": 0}, need_login=True).get("playlist") or {}
+    return {"name": p.get("name"), "description": p.get("description") or "",
+            "order": [t["id"] for t in p.get("trackIds") or []]}
+
+
+def _set_order(pid, ids):
+    api("playlist/manipulate/tracks", {"op": "update", "pid": int(pid), "trackIds": json.dumps(ids), "imme": "true"},
+        need_login=True)
+
+
+def _unique(ids):
+    seen, out = set(), []
+    for i in ids or []:
+        i = int(i)
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
 @mcp.tool()
 @_coded
-def create_playlist(name: str, private: bool = False) -> dict[str, Any]:
-    """Create a new playlist in your library."""
+def create_playlist(name: str, song_ids: list[int] | None = None, description: str = "", private: bool = False) -> dict[str, Any]:
+    """Create a playlist in your library, optionally filled in one go: songs in the given order and a description. The result is checked against what NetEase stored."""
     p = api("playlist/create", {"name": name, "privacy": 10 if private else 0, "type": "NORMAL"}, need_login=True).get("playlist") or {}
-    return _playlist_head(p) if p else {"name": name}
+    if not p.get("id"):
+        raise NcmError("NCM_REJECTED", "playlist was not created")
+    pid, want = p["id"], _unique(song_ids)
+    out = {"id": pid, "name": name}
+    step = "create"
+    try:
+        if want:
+            step = "add songs"
+            # NetEase puts each added batch on top of the playlist, in reverse. So the batches go in last-first,
+            # each reversed, and the playlist ends up in the order asked for. The check below is the safety net.
+            batches = [want[i:i + 500] for i in range(0, len(want), 500)]
+            for batch in reversed(batches):
+                api("playlist/manipulate/tracks", {"op": "add", "pid": pid, "trackIds": json.dumps(batch[::-1]),
+                                                   "imme": "true"}, need_login=True)
+            step = "order songs"
+            stored = _playlist_state(pid)["order"]
+            if stored != [x for x in want if x in stored]:
+                _set_order(pid, [x for x in want if x in stored])
+        if description:
+            step = "description"
+            api("playlist/desc/update", {"id": pid, "desc": description}, need_login=True)
+        step = "check"
+        st = _playlist_state(pid)
+    except NcmError as e:
+        # the playlist exists; say where it stopped so the rest can be finished with update_playlist / edit_playlist_songs
+        out.update(incomplete=True, stoppedAt=step, error=e.code + (f": {e.detail}" if e.detail else ""))
+        return out
+    out["tracks"] = len(st["order"])
+    missing = [x for x in want if x not in st["order"]]
+    if missing:
+        out["notAdded"] = missing
+    if st["order"] != [x for x in want if x in st["order"]]:
+        out["orderMismatch"] = True
+    if description and st["description"] != description:
+        out["descriptionMismatch"] = True
+    if private:
+        out["private"] = True
+    return out
+
+
+@mcp.tool()
+@_coded
+def update_playlist(playlist_id: int, name: str | None = None, description: str | None = None) -> dict[str, Any]:
+    """Rename one of your playlists and/or change its description. Returns the previous values too."""
+    before = _playlist_state(playlist_id)
+    if name is not None and name != before["name"]:
+        api("playlist/update/name", {"id": int(playlist_id), "name": name}, need_login=True)
+    if description is not None and description != before["description"]:
+        api("playlist/desc/update", {"id": int(playlist_id), "desc": description}, need_login=True)
+    after = _playlist_state(playlist_id)
+    return {"playlistId": int(playlist_id),
+            "before": {"name": before["name"], "description": before["description"]},
+            "now": {"name": after["name"], "description": after["description"]}}
 
 
 @mcp.tool()
 @_coded
 def delete_playlist(playlist_id: int) -> dict[str, Any]:
-    """Delete one of your playlists. Only on the user's explicit request."""
+    """Delete one of your playlists. Only on the user's explicit request. (Deleted playlists can be restored in the NetEase Cloud Music app.)"""
+    before = _playlist_state(playlist_id)
     api("playlist/remove", {"ids": json.dumps([int(playlist_id)])}, need_login=True)
-    return {"deleted": int(playlist_id)}
+    return {"deleted": int(playlist_id), "name": before["name"], "tracks": len(before["order"])}
 
 
 @mcp.tool()
 @_coded
-def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: list[int] | None = None) -> dict[str, Any]:
-    """Add songs to and/or remove songs from one of your playlists."""
-    done = {"playlistId": int(playlist_id)}
-    for op, ids in (("add", add), ("del", remove)):
-        if ids:
-            j = api("playlist/manipulate/tracks",
-                    {"op": op, "pid": int(playlist_id), "trackIds": json.dumps([int(i) for i in ids]), "imme": "true"},
-                    need_login=True)
-            done["added" if op == "add" else "removed"] = [int(i) for i in ids]
-            if j.get("count") is not None:
-                done["tracks"] = j["count"]
+def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: list[int] | None = None,
+                        order: list[int] | None = None) -> dict[str, Any]:
+    """Add songs to, remove songs from, and/or reorder one of your playlists (order: every song id in the new order). Returns where removed songs were and the previous order when reordering."""
+    pid = int(playlist_id)
+    done = {"playlistId": pid}
+    before = _playlist_state(pid)["order"] if (remove or order) else None
+    if add:
+        ids = _unique(add)
+        api("playlist/manipulate/tracks", {"op": "add", "pid": pid, "trackIds": json.dumps(ids), "imme": "true"},
+            need_login=True)
+        done["added"] = ids
+    if remove:
+        ids = _unique(remove)
+        api("playlist/manipulate/tracks", {"op": "del", "pid": pid, "trackIds": json.dumps(ids), "imme": "true"},
+            need_login=True)
+        done["removed"] = [{"id": i, "position": before.index(i) + 1} for i in ids if i in before]
+    if order:
+        want = _unique(order)
+        current = _playlist_state(pid)["order"]
+        if sorted(want) != sorted(current):
+            raise NcmError("NCM_REJECTED", "order must list every song in the playlist exactly once")
+        _set_order(pid, want)
+        done["previousOrder"] = before
+    final = _playlist_state(pid)["order"]
+    done["tracks"] = len(final)
+    if order and final != _unique(order):
+        done["orderMismatch"] = True
     return done
+
+
+@mcp.tool()
+@_coded
+def play_ranking(period: str = "week", limit: int = 100) -> dict[str, Any]:
+    """Your most-played songs, as NetEase counts them: period "week" (the last 7 days) or "all" (all time)."""
+    if period not in ("week", "all"):
+        raise NcmError("NCM_REJECTED", 'period must be "week" or "all"')
+    me = _me()
+    j = api("v1/play/record", {"uid": me["uid"], "type": 1 if period == "week" else 0}, need_login=True)
+    rows = (j.get("weekData" if period == "week" else "allData") or [])[:max(1, min(int(limit), 100))]
+    songs = []
+    for r in rows:
+        s = _song(r.get("song") or {})
+        s["plays"] = r.get("playCount")
+        songs.append(s)
+    return {"period": period, "songs": _mark_playable(songs)}
 
 
 @mcp.tool()

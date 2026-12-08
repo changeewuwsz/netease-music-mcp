@@ -11,6 +11,32 @@ Cloud Music app — your password never touches the server.
 > music or unlock VIP / region-restricted songs.
 > 非官方项目，用的是官方客户端自己的接口；**不**提供下载，也**不**解锁 VIP 或地区限制的歌曲。
 
+## What's different · 有什么不一样
+
+- **Scan and you're in — no slider captcha.** Sign-in uses the desktop client's QR flow, which NetEase's
+  anti-bot check lets through; the web player's flow gets stopped with a "behaviour verification" (8821).
+  **扫码就能登录，不用滑块验证。** 用的是电脑客户端的扫码流程，不会被网易云风控拦下要求"行为验证"。
+- **Works just as well outside mainland China.** Liking songs and "can I play this?" use the desktop
+  client's API, which treats listeners abroad the way the apps do; the web player's API rejects likes and
+  greys out many songs from abroad.
+  **在海外一样好用。** 红心和"能不能播放"走客户端接口，结果和 App 一致；网页版接口在海外会拒绝红心、把很多歌标成灰的。
+- **"Playable" means what the app means.** Songs are only marked unplayable when your account really
+  can't play them.
+  **"能不能播放"和 App 一致。** 只有你的账号真的放不了的歌才会标出来。
+- **Liked songs come with the time you liked them**, so "what did I like this week?" has a real answer.
+  **红心带时间**，能回答"我这周红心了什么"。
+- **Playlists built in one go** — songs in order and a description, checked against what NetEase stored.
+  **一次建好歌单**：歌曲、顺序、简介一步完成，建完自动核对。
+- **Every change can be undone.** Tools that change a playlist return what it was before (old name and
+  description, where removed songs were, the previous order).
+  **改动都能撤回。** 改歌单的工具会返回改之前的样子（旧名字和简介、删掉的歌原来的位置、原来的顺序）。
+- **One-line install, local or remote.** `uvx` runs it on your own computer for Claude Desktop / Claude Code;
+  `--http` serves it to claude.ai, ChatGPT or any agent, protected by OAuth. Tested with Claude and ChatGPT.
+  **一行命令安装，本地远程都行。** 本机直接给 Claude Desktop / Claude Code 用；加 `--http` 就能给 claude.ai、
+  ChatGPT 或其他 Agent 用，自带 OAuth 保护。Claude 和 ChatGPT 都实测过。
+
+**Not included · 没有的：** playback and downloads, podcasts, playlist covers. 不能播放或下载，没有播客，不能改歌单封面。
+
 ## Tools · 工具
 
 | Tool | What it does · 功能 |
@@ -20,10 +46,12 @@ Cloud Music app — your password never touches the server.
 | `search` | Songs, albums, artists, playlists · 搜索歌曲、专辑、歌手、歌单 |
 | `get_songs`, `get_lyrics` | Song details, lyrics (+ translation) · 歌曲详情、歌词（含翻译） |
 | `get_playlist`, `get_album`, `get_artist`, `get_charts` | Catalogue · 歌单、专辑、歌手、排行榜 |
-| `my_playlists`, `liked_songs`, `recently_played` | Your library · 我的歌单、红心、最近播放 |
+| `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song · 我的歌单、红心（带红心时间）、最近播放 |
+| `play_ranking` | Most-played songs, last week or all time · 听歌排行（最近一周 / 所有时间） |
 | `daily_recommendations`, `personal_fm` | 每日推荐、私人漫游 |
 | `like_song` | Like / unlike · 红心 / 取消红心 |
-| `create_playlist`, `delete_playlist`, `edit_playlist_songs` | Manage playlists · 建歌单、删歌单、加删歌曲 |
+| `create_playlist` | Create a playlist with its songs in order and a description, in one go · 一次建好歌单（歌曲、顺序、简介） |
+| `update_playlist`, `edit_playlist_songs`, `delete_playlist` | Rename, describe, add / remove / reorder songs, delete — each returns what it was before · 改名、改简介、加删歌、调顺序、删歌单（都会返回改之前的样子） |
 | `ncm_troubleshoot` | Explains an error code · 解释错误代码 |
 
 ## Run · 运行
