@@ -1060,14 +1060,77 @@ def open_link(link: str) -> dict[str, Any]:
 
 @_tool
 @_coded
-def my_playlists() -> dict[str, Any]:
-    """Your playlists: the ones you made (the first is your liked songs) and the ones you saved."""
-    me = _me()
-    j = api("user/playlist", {"uid": me["uid"], "limit": 1000, "offset": 0, "includeVideo": True}, need_login=True)
+def my_playlists(user_id: Annotated[int, Field(description="Another user's id, to see their public playlists")] = 0) -> dict[str, Any]:
+    """Your playlists, or another user's with user_id: the ones made (the first is the liked songs) and the ones saved."""
+    uid = int(user_id) or _me()["uid"]
+    j = api("user/playlist", {"uid": uid, "limit": 1000, "offset": 0, "includeVideo": True}, need_login=not user_id)
     made, saved = [], []
     for p in j.get("playlist") or []:
-        ((made if (p.get("creator") or {}).get("userId") == me["uid"] else saved)).append(_playlist_head(p))
+        ((made if (p.get("creator") or {}).get("userId") == uid else saved)).append(_playlist_head(p))
+    if user_id and not made and not saved:   # everyone has a liked-songs playlist, so nothing at all means hidden
+        return {"userId": uid, "public": False}
     return {"made": made, "saved": saved}
+
+
+_PEOPLE_MAX = 1000
+
+
+def _person(u, mutual=True):
+    out = {"userId": u.get("userId"), "nickname": u.get("nickname")}
+    if u.get("remarkName"):
+        out["remark"] = u["remarkName"]
+    if mutual and u.get("mutual"):
+        out["mutual"] = True
+    if u.get("signature"):
+        out["signature"] = u["signature"][:100]
+    out["playlists"] = u.get("playlistCount")
+    return out
+
+
+@_tool
+@_coded
+def my_people(which: Annotated[Literal["following", "followers", "friends"], Field(
+                  description='"friends": people you follow who follow you back')] = "following",
+              limit: _count(100, "How many people") = 50,
+              next: Annotated[str, Field(description="The next value from the previous result, for the following page")] = "") -> dict[str, Any]:
+    """People you follow, your followers, or your friends (mutual follows)."""
+    if which not in ("following", "followers", "friends"):
+        raise NcmError("NCM_REJECTED", "which must be following, followers or friends")
+    uid = _me()["uid"]
+    n = max(1, min(int(limit), 100))
+    nxt = next.strip()
+    if nxt and not nxt.isdigit():
+        raise NcmError("NCM_REJECTED", "next must be the value from the previous result")
+    if which == "followers":
+        body = {"userId": uid, "limit": n}
+        body.update({"lasttime": int(nxt)} if nxt else {"time": -1})
+        j = api(f"user/getfolloweds/{uid}", body, need_login=True)
+        people = j.get("followeds") or []
+        out = {"people": [_person(u) for u in people]}
+        if j.get("more") and people and people[-1].get("time"):
+            out["next"] = str(people[-1]["time"])
+        return out
+    start = int(nxt or 0)
+    if which == "following":
+        j = api(f"user/getfollows/{uid}", {"offset": start, "limit": n, "order": True}, need_login=True)
+        people = j.get("follow") or []
+        out = {"people": [_person(u) for u in people]}
+        if j.get("more") and people:
+            out["next"] = str(start + len(people))
+        return out
+    everyone, off = [], 0   # friends: the mutual ones among everyone you follow
+    while off < _PEOPLE_MAX:
+        j = api(f"user/getfollows/{uid}", {"offset": off, "limit": 100, "order": True}, need_login=True)
+        page = j.get("follow") or []
+        everyone += page
+        if not j.get("more") or not page:
+            break
+        off += len(page)
+    friends = [_person(u, mutual=False) for u in everyone if u.get("mutual")]
+    out = {"total": len(friends), "people": friends[start:start + n]}
+    if start + n < len(friends):
+        out["next"] = str(start + n)
+    return out
 
 
 @_tool
@@ -1324,12 +1387,18 @@ def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: 
 
 @_tool
 @_coded
-def play_ranking(period: Literal["week", "all"] = "week", limit: _count(100, "How many songs") = 100) -> dict[str, Any]:
-    """Your most-played songs: period "week" (the last 7 days) or "all" (all time)."""
+def play_ranking(period: Literal["week", "all"] = "week", limit: _count(100, "How many songs") = 100,
+                 user_id: Annotated[int, Field(description="Another user's id, to see their ranking")] = 0) -> dict[str, Any]:
+    """Most-played songs, yours or another user's: period "week" (the last 7 days) or "all" (all time)."""
     if period not in ("week", "all"):
         raise NcmError("NCM_REJECTED", 'period must be "week" or "all"')
-    me = _me()
-    j = api("v1/play/record", {"uid": me["uid"], "type": 1 if period == "week" else 0}, need_login=True)
+    uid = int(user_id) or _me()["uid"]
+    try:
+        j = api("v1/play/record", {"uid": uid, "type": 1 if period == "week" else 0}, need_login=True)
+    except NcmError as e:
+        if user_id and e.code == "NCM_REJECTED" and e.detail.startswith("-2"):
+            return {"period": period, "userId": uid, "public": False}
+        raise
     rows = (j.get("weekData" if period == "week" else "allData") or [])[:max(1, min(int(limit), 100))]
     songs = []
     for r in rows:

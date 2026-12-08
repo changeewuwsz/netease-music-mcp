@@ -52,9 +52,10 @@ Cloud Music app — your password never touches the server.
 | `get_covers` | Album covers, playlist covers and artist photos as images · 专辑封面、歌单封面、歌手照片（直接返回图片） |
 | `get_comments` | Comments on a song, playlist or album — recommended, hot or latest, like the app, with the replies under each · 歌曲、歌单、专辑的评论（推荐 / 最热 / 最新，和 App 一样，附带楼中楼回复） |
 | `get_playlist`, `get_album`, `get_artist`, `get_charts` | Catalogue · 歌单、专辑、歌手、排行榜 |
-| `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song · 我的歌单、红心（带红心时间）、最近播放 |
+| `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song; `my_playlists` also shows another user's public playlists · 我的歌单、红心（带红心时间）、最近播放；也能看别人公开的歌单 |
 | `get_playlist` / `liked_songs` with `find` | Search inside a playlist or your liked songs, done on the server · 在歌单或红心里搜歌（服务器上搜好，只把结果交给模型） |
-| `play_ranking` | Most-played songs, last week or all time · 听歌排行（最近一周 / 所有时间） |
+| `play_ranking` | Most-played songs, last week or all time — yours or a friend's · 听歌排行（最近一周 / 所有时间；自己的或别人公开的） |
+| `my_people` | People you follow, your followers, friends (mutual follows) · 我关注的人、粉丝、互关好友 |
 | `daily_recommendations`, `personal_fm` | 每日推荐、私人漫游 |
 | `like_song` | Like / unlike · 红心 / 取消红心 |
 | `save_playlist`, `follow_artist`, `followed_artists` | Save others' playlists, follow artists, list who you follow · 收藏别人的歌单、关注歌手、我关注的歌手 |
