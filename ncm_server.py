@@ -326,9 +326,12 @@ def _client_detail(ids):
     """Song details and privileges as the desktop client sees them (eapi). The web player's API (weapi)
     applies stricter rules to IPs outside mainland China and marks songs unplayable that the apps play fine."""
     songs, privs = {}, {}
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
+    todo = [ids[i:i + 400] for i in range(0, len(ids), 400)]
+    while todo:
+        chunk = todo.pop(0)
         j = _eapi("/api/v3/song/detail", {"c": json.dumps([{"id": x} for x in chunk])})
+        if j.get("code") == 404:   # none of these songs exists any more (removed from NetEase)
+            continue
         if j.get("code") != 200:
             log(f"eapi song/detail: {str(j)[:200]}")
             if j.get("code") in (-460, -462, 405):
@@ -339,12 +342,46 @@ def _client_detail(ids):
     return songs, privs
 
 
+_SONG_TTL = 600
+_song_cache = {}   # id -> (time, shaped song); cleared on sign-in / sign-out
+
+
 def _songs_by_id(ids):
     ids = [int(i) for i in ids]
-    songs, privs = _client_detail(ids)
-    if not _signed_in_cookie():
-        privs = {}  # a guest may play nothing at all; that says nothing about the song
-    return [_song(songs[x], privs.get(x)) for x in ids if x in songs]
+    now = time.time()
+    missing = [x for x in dict.fromkeys(ids) if not (x in _song_cache and now - _song_cache[x][0] < _SONG_TTL)]
+    if missing:
+        songs, privs = _client_detail(missing)
+        if not _signed_in_cookie():
+            privs = {}  # a guest may play nothing at all; that says nothing about the song
+        for x in missing:
+            # a song NetEase no longer has is remembered as None, so it isn't asked for again and again
+            _song_cache[x] = (now, _song(songs[x], privs.get(x)) if x in songs else None)
+    return [dict(_song_cache[x][1]) for x in ids if x in _song_cache and _song_cache[x][1]]
+
+
+def _matches(song, words):
+    text = " ".join([song.get("name") or "", song.get("alias") or "", song.get("album") or "", *song.get("artists", [])]).lower()
+    return all(w in text for w in words)
+
+
+def _find_tracks(tracks, find, key, limit, offset):
+    """Search a playlist's songs on the server: only the matches (with their position) go to the model."""
+    words = find.lower().split()
+    songs = {x["id"]: x for x in _songs_by_id([t["id"] for t in tracks])}
+    hits = []
+    for pos, t in enumerate(tracks, 1):
+        sg = songs.get(t["id"])
+        if sg and _matches(sg, words):
+            sg = dict(sg, position=pos)
+            if t.get("at"):
+                sg[key] = _when(t["at"])
+            hits.append(sg)
+    page = hits[int(offset):int(offset) + max(1, min(int(limit), 500))]
+    out = {"found": len(hits), "songs": page}
+    if int(offset) + len(page) < len(hits):
+        out["nextOffset"] = int(offset) + len(page)
+    return out
 
 
 def _mark_playable(out):
@@ -460,6 +497,7 @@ def _poll_login(key):
             elif code == 803:
                 _save_session(_load_session())
                 _me_cache.clear()
+                _song_cache.clear()
                 _login["state"] = "signed_in"
                 log("signed in by QR")
                 return
@@ -571,6 +609,7 @@ def ncm_logout() -> dict[str, Any]:
     except FileNotFoundError:
         pass
     _me_cache.clear()
+    _song_cache.clear()
     return {"signedIn": False}
 
 
@@ -675,13 +714,17 @@ def _strip_lrc(text):
 
 @mcp.tool()
 @_coded
-def get_playlist(playlist_id: int, limit: _count(500, "How many songs") = 100, offset: _Offset = 0) -> dict[str, Any]:
+def get_playlist(playlist_id: int, limit: _count(500, "How many songs") = 100, offset: _Offset = 0,
+                 find: Annotated[str, Field(description="Only songs whose title, artist or album contain these words")] = "") -> dict[str, Any]:
     """A playlist's details and its songs, each with when it was added (limit/offset page through long playlists)."""
     p = api("v6/playlist/detail", {"id": int(playlist_id), "n": 0, "s": 0}).get("playlist") or {}
     head = _playlist_head(p)
     if p.get("description"):
         head["description"] = p["description"][:500]
     tracks = p.get("trackIds") or []
+    if find.strip():
+        head.update(_find_tracks(tracks, find, "addedAt", limit, offset))
+        return head
     page = tracks[int(offset):int(offset) + max(1, min(int(limit), 500))]
     head["songs"] = _with_added(page)
     if int(offset) + len(page) < len(tracks):
@@ -833,7 +876,8 @@ def my_playlists() -> dict[str, Any]:
 
 @mcp.tool()
 @_coded
-def liked_songs(limit: _count(500, "How many songs") = 100, offset: _Offset = 0, since: str = "") -> dict[str, Any]:
+def liked_songs(limit: _count(500, "How many songs") = 100, offset: _Offset = 0, since: str = "",
+                find: Annotated[str, Field(description="Only songs whose title, artist or album contain these words")] = "") -> dict[str, Any]:
     """Songs you liked (❤), newest first, each with when you liked it. since: only songs liked on or after this date (YYYY-MM-DD, local time)."""
     me = _me()
     j = api("user/playlist", {"uid": me["uid"], "limit": 1, "offset": 0, "includeVideo": False}, need_login=True)
@@ -847,6 +891,8 @@ def liked_songs(limit: _count(500, "How many songs") = 100, offset: _Offset = 0,
         except ValueError:
             raise NcmError("NCM_REJECTED", "since must look like 2026-01-31")
         tracks = [t for t in tracks if (t.get("at") or 0) >= cut]
+    if find.strip():
+        return {"total": len(tracks), **_find_tracks(tracks, find, "likedAt", limit, offset)}
     page = tracks[int(offset):int(offset) + max(1, min(int(limit), 500))]
     out = {"total": len(tracks), "songs": _with_added(page, key="likedAt")}
     if int(offset) + len(page) < len(tracks):

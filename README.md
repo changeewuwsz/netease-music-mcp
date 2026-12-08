@@ -51,6 +51,7 @@ Cloud Music app — your password never touches the server.
 | `get_songs`, `get_lyrics` | Song details, lyrics (+ translation) · 歌曲详情、歌词（含翻译） |
 | `get_playlist`, `get_album`, `get_artist`, `get_charts` | Catalogue · 歌单、专辑、歌手、排行榜 |
 | `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song · 我的歌单、红心（带红心时间）、最近播放 |
+| `get_playlist` / `liked_songs` with `find` | Search inside a playlist or your liked songs, done on the server · 在歌单或红心里搜歌（服务器上搜好，只把结果交给模型） |
 | `play_ranking` | Most-played songs, last week or all time · 听歌排行（最近一周 / 所有时间） |
 | `daily_recommendations`, `personal_fm` | 每日推荐、私人漫游 |
 | `like_song` | Like / unlike · 红心 / 取消红心 |
