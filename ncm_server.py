@@ -924,12 +924,13 @@ def _comments_call(path, body):
 
 
 def _comment(c, parent_id=None):
-    item = {"text": c.get("content") or ("[picture]" if c.get("contentPicUrl") else None),
+    item = {"by": (c.get("user") or {}).get("nickname"),
+            "text": c.get("content") or ("[picture]" if c.get("contentPicUrl") else None),
             "likes": c.get("likedCount") or 0, "at": _when(c.get("time"))}
     br = (c.get("beReplied") or [{}])[0]
     # inside a floor, a reply to the floor's own comment needs no quote; a reply to another reply does
     if br.get("content") and br.get("beRepliedCommentId") != parent_id:
-        item["replyingTo"] = br["content"]
+        item["replyingTo"] = {"by": (br.get("user") or {}).get("nickname"), "text": br["content"]}
     return item
 
 
