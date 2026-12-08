@@ -871,12 +871,23 @@ def _fetch_picture(url, size):
     if not host.endswith(".music.126.net"):
         return None
     _wait_turn()
-    r = requests.get(f"{url}?param={size}y{size}", timeout=15, headers={"User-Agent": UA})
-    kind = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower().replace("image/jpg", "image/jpeg")
-    if r.status_code != 200 or kind not in ("image/jpeg", "image/png", "image/webp", "image/gif") or len(r.content) > 3_000_000:
-        log(f"cover {host}: HTTP {r.status_code} {kind} {len(r.content)} bytes")
-        return None
-    return Image(data=r.content, format=kind.split("/")[1])
+    # no redirects: only the checked host is ever contacted; and the download stops at the size limit
+    with requests.get(f"{url}?param={size}y{size}", timeout=15, headers={"User-Agent": UA},
+                      allow_redirects=False, stream=True) as r:
+        kind = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower().replace("image/jpg", "image/jpeg")
+        if r.status_code != 200 or kind not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+            log(f"cover {host}: HTTP {r.status_code} {kind}")
+            return None
+        data = bytearray()
+        for chunk in r.iter_content(65536):
+            data += chunk
+            if len(data) > _PICTURE_MAX:
+                log(f"cover {host}: over {_PICTURE_MAX} bytes, stopped")
+                return None
+    return Image(data=bytes(data), format=kind.split("/")[1])
+
+
+_PICTURE_MAX = 3_000_000
 
 
 @_tool
