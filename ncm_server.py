@@ -1123,9 +1123,15 @@ def _age_text(ms):
 @_tool
 @_coded
 def get_user(user_id: Annotated[int, Field(description="A user's id; leave out for yourself")] = 0) -> dict[str, Any]:
-    """A user's profile: nickname, level, how many songs they have listened to, followers, and what they show publicly."""
-    me = not user_id
-    uid = int(user_id) or _me()["uid"]
+    """A user's profile: nickname, level, how many songs they have listened to, followers, and what they show publicly; for yourself also your 云贝 balance."""
+    try:
+        my_uid = _me()["uid"] if (not user_id or _signed_in_cookie()) else None
+    except NcmError:
+        if not user_id:
+            raise
+        my_uid = None   # an expired sign-in shouldn't stop looking at someone else
+    uid = int(user_id) or my_uid
+    me = uid == my_uid   # also when your own id is passed
     j = api(f"v1/user/detail/{uid}", need_login=me)
     p = j.get("profile") or {}
     shown = p.get("privacyItemUnlimit") or {}
@@ -1145,6 +1151,11 @@ def get_user(user_id: Annotated[int, Field(description="A user's id; leave out f
     if ok("villageAge") and j.get("createTime"):
         out["joined"] = _beijing_date(j["createTime"]).isoformat()   # Beijing time, as the app
     out["playRankingPublic"] = bool(j.get("peopleCanSeeMyPlayRecord"))
+    pts = j.get("userPoint") or {}
+    if me and pts.get("balance") is not None:   # your own 云贝 only; others' is never returned
+        out["cloudCoins"] = pts["balance"]
+        if pts.get("blockBalance"):
+            out["cloudCoinsFrozen"] = pts["blockBalance"]
     return out
 
 
