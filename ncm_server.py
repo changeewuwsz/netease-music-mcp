@@ -140,7 +140,7 @@ HANDBOOK = {
     },
     "NCM_UNREACHABLE": {
         "what": "music.163.com did not answer (network problem or timeout).",
-        "model_can": "Try once more a little later. Do not loop.",
+        "model_can": "Try once more a little later. Do not loop. If the call was a change (creating a playlist, adding songs), first check whether it happened, so it isn't done twice.",
         "user_can": "Check the computer running this server is online.",
     },
     "NCM_REJECTED": {
@@ -268,6 +268,30 @@ def _cool_down():
     log(f"NetEase says too frequent; pausing calls for {_COOLDOWN}s")
 
 
+# NetEase quietly closes kept-alive connections that sit idle; the next request on one fails with
+# "Remote end closed connection without response". So after a pause the pooled connections are dropped first,
+# and a request that still hits a dead connection is sent once more on a fresh one — except the few that
+# could take effect twice (creating a playlist, adding songs).
+_IDLE_RESET = 30
+_net = {"last": 0.0}
+
+
+def _post(s, url, retry, **kw):
+    if time.time() - _net["last"] > _IDLE_RESET:
+        s.close()
+    try:
+        r = s.post(url, **kw)
+    except requests.ConnectionError as e:
+        if not retry:
+            raise
+        log(f"connection dropped ({type(e).__name__}); retrying once on a new connection")
+        s.close()
+        _wait_turn()
+        r = s.post(url, **kw)
+    _net["last"] = time.time()
+    return r
+
+
 def api(path, obj=None, need_login=False):
     """POST /weapi/<path>; returns the JSON body, or raises NcmError."""
     s = _load_session()
@@ -277,7 +301,8 @@ def api(path, obj=None, need_login=False):
     body = dict(obj or {})
     body["csrf_token"] = csrf
     _wait_turn()
-    r = s.post(f"{BASE}/weapi/{path}", params={"csrf_token": csrf}, data=_weapi_form(body), timeout=20)
+    once = path == "playlist/create" or (path == "playlist/manipulate/tracks" and body.get("op") == "add")
+    r = _post(s, f"{BASE}/weapi/{path}", not once, params={"csrf_token": csrf}, data=_weapi_form(body), timeout=20)
     if r.status_code >= 500:
         raise NcmError("NCM_UNREACHABLE")
     try:
@@ -488,7 +513,7 @@ def _eapi(path, obj):
     if s.cookies.get("MUSIC_U"):
         h["MUSIC_U"] = s.cookies.get("MUSIC_U")
     _wait_turn()
-    r = s.post("https://interface.music.163.com/eapi" + path[4:],
+    r = _post(s, "https://interface.music.163.com/eapi" + path[4:], True,
                data=_eapi_form(path, {**obj, "header": json.dumps(h), "e_r": False}),
                headers={"User-Agent": _PC_UA, "Cookie": "; ".join(f"{k}={v}" for k, v in h.items())},
                timeout=15)
