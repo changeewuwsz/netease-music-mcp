@@ -43,7 +43,7 @@ Cloud Music app — your password never touches the server.
 |---|---|
 | `ncm_login` | QR code to scan in the app · 返回登录二维码 |
 | `ncm_status` / `ncm_logout` | Who is signed in / sign out · 登录状态 / 退出 |
-| `search` | Songs, albums, artists, playlists · 搜索歌曲、专辑、歌手、歌单 |
+| `search` | Songs, albums, artists, playlists — one query or up to 30 at once · 搜索歌曲、专辑、歌手、歌单，一次可以搜多首（最多 30） |
 | `get_songs`, `get_lyrics` | Song details, lyrics (+ translation) · 歌曲详情、歌词（含翻译） |
 | `get_playlist`, `get_album`, `get_artist`, `get_charts` | Catalogue · 歌单、专辑、歌手、排行榜 |
 | `my_playlists`, `liked_songs`, `recently_played` | Your library, with when you liked each song · 我的歌单、红心（带红心时间）、最近播放 |

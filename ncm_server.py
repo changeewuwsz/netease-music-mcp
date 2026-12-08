@@ -228,6 +228,31 @@ def _signed_in_cookie() -> bool:
     return bool(_load_session().cookies.get("MUSIC_U"))
 
 
+# NetEase answers "操作频繁" (405) when requests come too fast, and keeps refusing for a while.
+# All requests go out one at a time with a short gap; after a 405 the server stops calling NetEase for a minute
+# instead of making the block last longer.
+_PACE = 0.3
+_COOLDOWN = 60
+_pace_lock = threading.Lock()
+_pace = {"last": 0.0, "cool_until": 0.0}
+
+
+def _wait_turn():
+    with _pace_lock:
+        now = time.time()
+        if now < _pace["cool_until"]:
+            raise NcmError("RATE_LIMITED")
+        gap = _pace["last"] + _PACE - now
+        if gap > 0:
+            time.sleep(gap)
+        _pace["last"] = time.time()
+
+
+def _cool_down():
+    _pace["cool_until"] = time.time() + _COOLDOWN
+    log(f"NetEase says too frequent; pausing calls for {_COOLDOWN}s")
+
+
 def api(path, obj=None, need_login=False):
     """POST /weapi/<path>; returns the JSON body, or raises NcmError."""
     s = _load_session()
@@ -236,6 +261,7 @@ def api(path, obj=None, need_login=False):
     csrf = s.cookies.get("__csrf") or ""
     body = dict(obj or {})
     body["csrf_token"] = csrf
+    _wait_turn()
     r = s.post(f"{BASE}/weapi/{path}", params={"csrf_token": csrf}, data=_weapi_form(body), timeout=20)
     if r.status_code >= 500:
         raise NcmError("NCM_UNREACHABLE")
@@ -251,6 +277,8 @@ def api(path, obj=None, need_login=False):
     log(f"{path}: code {code} {msg!r}")
     if code in (301, 302) or code == 50000005 and need_login:
         raise NcmError("SIGN_IN_NEEDED")
+    if code in (405, 509):
+        _cool_down()
     if code in (-460, -462, 405, 509):
         raise NcmError("RATE_LIMITED")
     raise NcmError("NCM_REJECTED", f"{code} {msg}".strip())
@@ -405,11 +433,15 @@ def _eapi(path, obj):
     h["__csrf"] = s.cookies.get("__csrf") or ""
     if s.cookies.get("MUSIC_U"):
         h["MUSIC_U"] = s.cookies.get("MUSIC_U")
+    _wait_turn()
     r = s.post("https://interface.music.163.com/eapi" + path[4:],
                data=_eapi_form(path, {**obj, "header": json.dumps(h), "e_r": False}),
                headers={"User-Agent": _PC_UA, "Cookie": "; ".join(f"{k}={v}" for k, v in h.items())},
                timeout=15)
-    return r.json()
+    j = r.json()
+    if j.get("code") in (405, 509):
+        _cool_down()
+    return j
 
 
 _login = {"key": None, "state": None}
@@ -549,17 +581,45 @@ _TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000}
 
 @mcp.tool()
 @_coded
-def search(query: str, type: Literal["song", "album", "artist", "playlist"] = "song",
-           limit: _count(50, "How many results") = 10, offset: _Offset = 0) -> dict[str, Any]:
-    """Search NetEase Cloud Music. type: song | album | artist | playlist."""
+def search(query: str = "", queries: Annotated[list[str] | None, Field(
+               description="Several searches at once, e.g. one song title per entry (up to 30)",
+               json_schema_extra={"maxItems": 30})] = None,
+           type: Literal["song", "album", "artist", "playlist"] = "song",
+           limit: _count(50, "How many results for query") = 10,
+           per_query: _count(10, "How many results for each entry of queries") = 3,
+           offset: _Offset = 0) -> dict[str, Any]:
+    """Search NetEase Cloud Music: one query, or several at once with queries."""
     t = _TYPES.get(type)
     if not t:
         raise NcmError("NCM_REJECTED", f"type must be one of {', '.join(_TYPES)}")
-    limit = max(1, min(int(limit), 50))
-    r = (api("search/get", {"s": query, "type": t, "limit": limit, "offset": int(offset)}).get("result") or {})
+    many = [q for q in (queries or []) if str(q).strip()][:30]
+    if not many and not query.strip():
+        raise NcmError("NCM_REJECTED", "give query or queries")
+    n = max(1, min(int(per_query), 10)) if many else max(1, min(int(limit), 50))
+    raws = [(q, _search_raw(q, t, n, 0 if many else int(offset))) for q in (many or [query])]
+    shaped = [_search_result(type, r) for _, r in raws]
+    if not many:
+        return shaped[0]
+    return {"results": [{"query": q, **res} for (q, _), res in zip(raws, shaped)]}
+
+
+def _search_raw(q, t, n, offset):
+    """The desktop client's search: one request per query, songs come with cover and privilege."""
+    j = _eapi("/api/cloudsearch/pc", {"s": q, "type": t, "limit": n, "offset": offset, "total": True})
+    code = j.get("code")
+    if code == 200:
+        return j.get("result") or {}
+    log(f"cloudsearch: code {code} {j.get('message') or j.get('msg') or ''!r}")
+    if code in (-460, -462, 405, 509):
+        raise NcmError("RATE_LIMITED")
+    raise NcmError("NCM_REJECTED", f"{code} {j.get('message') or ''}".strip())
+
+
+def _search_result(type, r):
     if type == "song":
-        ids = [s["id"] for s in r.get("songs") or []]
-        return {"total": r.get("songCount"), "songs": _songs_by_id(ids) if ids else []}
+        signed = _signed_in_cookie()
+        return {"total": r.get("songCount"),
+                "songs": [_song(x, x.get("privilege") if signed else None) for x in r.get("songs") or []]}
     if type == "album":
         return {"total": r.get("albumCount"), "albums": [
             {"id": a["id"], "name": a.get("name"), "artist": (a.get("artist") or {}).get("name"),
