@@ -1051,7 +1051,7 @@ def _link_target(text):
     if not ident:
         after = segs[segs.index(kind) + 1:]
         ident = next((x for x in after if x.isdigit()), None)
-    if not ident or not str(ident).isdigit():
+    if not ident or not str(ident).isdigit() or int(ident) == 0:
         raise NcmError("NCM_REJECTED", f"no id in the {kind} link")
     return kind, int(ident)
 
@@ -1101,14 +1101,23 @@ _SIGNS = ((1, 20, "水瓶座"), (2, 19, "双鱼座"), (3, 21, "白羊座"), (4, 
           (7, 23, "狮子座"), (8, 23, "处女座"), (9, 23, "天秤座"), (10, 24, "天蝎座"), (11, 23, "射手座"), (12, 22, "摩羯座"))
 
 
+_NO_BIRTHDAY = -2209017600000   # 1900-01-01 Beijing time: NetEase's value for "no birthday"
+
+
+def _beijing_date(ms):
+    """The calendar date in Beijing time; works before 1970 too (time.gmtime doesn't on Windows)."""
+    import datetime
+    return (datetime.datetime(1970, 1, 1) + datetime.timedelta(milliseconds=ms, hours=8)).date()
+
+
 def _age_text(ms):
     """'90后 · 双鱼座' from a birthday, as the app shows it."""
-    t = time.gmtime(ms / 1000 + 8 * 3600)   # NetEase stores birthdays as midnight Beijing time
+    t = _beijing_date(ms)   # NetEase stores birthdays as midnight Beijing time
     sign = "摩羯座"
     for m, d, name in _SIGNS:
-        if (t.tm_mon, t.tm_mday) >= (m, d):
+        if (t.month, t.day) >= (m, d):
             sign = name
-    return f"{t.tm_year % 100 // 10 * 10:02d}后 · {sign}"
+    return f"{t.year % 100 // 10 * 10:02d}后 · {sign}"
 
 
 @_tool
@@ -1126,7 +1135,7 @@ def get_user(user_id: Annotated[int, Field(description="A user's id; leave out f
         out["signature"] = p["signature"]
     if ok("gender") and p.get("gender") in (1, 2):
         out["gender"] = "male" if p["gender"] == 1 else "female"
-    if ok("age") and (p.get("birthday") or 0) > 0:
+    if ok("age") and (p.get("birthday") or _NO_BIRTHDAY) > _NO_BIRTHDAY:
         out["age"] = _age_text(p["birthday"])
     out.update(level=j.get("level"), listenedSongs=j.get("listenSongs"),
                following=p.get("follows"), followers=p.get("followeds"),
@@ -1134,7 +1143,7 @@ def get_user(user_id: Annotated[int, Field(description="A user's id; leave out f
     if p.get("vipType"):
         out["vip"] = True
     if ok("villageAge") and j.get("createTime"):
-        out["joined"] = time.strftime("%Y-%m-%d", time.localtime(j["createTime"] / 1000))
+        out["joined"] = _beijing_date(j["createTime"]).isoformat()   # Beijing time, as the app
     out["playRankingPublic"] = bool(j.get("peopleCanSeeMyPlayRecord"))
     return out
 
