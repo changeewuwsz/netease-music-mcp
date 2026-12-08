@@ -862,6 +862,9 @@ def _cover_urls(ids, of):
         elif of == "playlist":
             p = api("v6/playlist/detail", {"id": i, "n": 0, "s": 0}).get("playlist") or {}
             out.append((i, p.get("name"), p.get("coverImgUrl")))
+        elif of == "user":
+            u = api(f"v1/user/detail/{i}").get("profile") or {}
+            out.append((i, u.get("nickname"), u.get("avatarUrl")))
         else:
             a = api(f"v1/artist/{i}").get("artist") or {}
             out.append((i, a.get("name"), a.get("picUrl")))
@@ -898,11 +901,11 @@ _PICTURE_MAX = 3_000_000
 @_tool
 @_coded
 def get_covers(ids: Annotated[list[int], Field(description="Up to 10 ids", json_schema_extra={"maxItems": 10})],
-               of: Literal["song", "album", "playlist", "artist"] = "song",
+               of: Literal["song", "album", "playlist", "artist", "user"] = "song",
                size: _count(1000, "Picture size in pixels") = 300) -> list:
     """Cover pictures of songs, albums or playlists, or artists' photos, shown as images."""
-    if of not in ("song", "album", "playlist", "artist"):
-        raise NcmError("NCM_REJECTED", "of must be song, album, playlist or artist")
+    if of not in ("song", "album", "playlist", "artist", "user"):
+        raise NcmError("NCM_REJECTED", "of must be song, album, playlist, artist or user")
     ids = list(dict.fromkeys(int(i) for i in ids))[:10]
     if not ids:
         raise NcmError("NCM_REJECTED", "give at least one id")
@@ -1069,6 +1072,8 @@ def open_link(link: str) -> dict[str, Any]:
         return {"type": "album", **get_album(ident)}
     if kind == "artist":
         return {"type": "artist", **get_artist(ident)}
+    if kind == "user":
+        return {"type": "user", **get_user(ident)}
     raise NcmError("NCM_REJECTED", f"{kind} links are not supported")
 
 
@@ -1089,6 +1094,49 @@ def my_playlists(user_id: Annotated[int, Field(description="Another user's id, t
 
 
 _PEOPLE_MAX = 1000
+
+
+# the day each sign starts; before 1-20 it is still 摩羯座
+_SIGNS = ((1, 20, "水瓶座"), (2, 19, "双鱼座"), (3, 21, "白羊座"), (4, 20, "金牛座"), (5, 21, "双子座"), (6, 22, "巨蟹座"),
+          (7, 23, "狮子座"), (8, 23, "处女座"), (9, 23, "天秤座"), (10, 24, "天蝎座"), (11, 23, "射手座"), (12, 22, "摩羯座"))
+
+
+def _age_text(ms):
+    """'90后 · 双鱼座' from a birthday, as the app shows it."""
+    t = time.gmtime(ms / 1000 + 8 * 3600)   # NetEase stores birthdays as midnight Beijing time
+    sign = "摩羯座"
+    for m, d, name in _SIGNS:
+        if (t.tm_mon, t.tm_mday) >= (m, d):
+            sign = name
+    return f"{t.tm_year % 100 // 10 * 10:02d}后 · {sign}"
+
+
+@_tool
+@_coded
+def get_user(user_id: Annotated[int, Field(description="A user's id; leave out for yourself")] = 0) -> dict[str, Any]:
+    """A user's profile: nickname, level, how many songs they have listened to, followers, and what they show publicly."""
+    me = not user_id
+    uid = int(user_id) or _me()["uid"]
+    j = api(f"v1/user/detail/{uid}", need_login=me)
+    p = j.get("profile") or {}
+    shown = p.get("privacyItemUnlimit") or {}
+    ok = lambda item: me or shown.get(item) is True   # respect what the user chose to hide (NetEase leaks some of it)
+    out = {"userId": uid, "nickname": p.get("nickname")}
+    if p.get("signature"):
+        out["signature"] = p["signature"]
+    if ok("gender") and p.get("gender") in (1, 2):
+        out["gender"] = "male" if p["gender"] == 1 else "female"
+    if ok("age") and (p.get("birthday") or 0) > 0:
+        out["age"] = _age_text(p["birthday"])
+    out.update(level=j.get("level"), listenedSongs=j.get("listenSongs"),
+               following=p.get("follows"), followers=p.get("followeds"),
+               playlists=p.get("playlistCount"), playlistSaves=p.get("playlistBeSubscribedCount"))
+    if p.get("vipType"):
+        out["vip"] = True
+    if ok("villageAge") and j.get("createTime"):
+        out["joined"] = time.strftime("%Y-%m-%d", time.localtime(j["createTime"] / 1000))
+    out["playRankingPublic"] = bool(j.get("peopleCanSeeMyPlayRecord"))
+    return out
 
 
 def _person(u, mutual=True):
