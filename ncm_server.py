@@ -18,7 +18,18 @@ Runs over stdio by default (Claude Desktop / Claude Code). `--http` serves Strea
 What tools tell the model: a normal result carries no "in case of trouble" text. A failure carries
 only an error code; what it means and what can be done is in ncm_troubleshoot."""
 import argparse, base64, functools, getpass, hashlib, io, json, os, pathlib, random, secrets, string, sys, threading, time, traceback
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
+
+
+def _count(default_max, what):
+    """An int parameter whose range shows up in the tool's schema. Out-of-range values are clamped, not refused."""
+    return Annotated[int, Field(description=f"{what}, 1 to {default_max}", json_schema_extra={"minimum": 1, "maximum": default_max})]
+
+
+_Offset = Annotated[int, Field(description="How many to skip (for paging); use nextOffset from the previous result",
+                               json_schema_extra={"minimum": 0})]
 
 import qrcode
 import requests
@@ -538,7 +549,8 @@ _TYPES = {"song": 1, "album": 10, "artist": 100, "playlist": 1000}
 
 @mcp.tool()
 @_coded
-def search(query: str, type: str = "song", limit: int = 10, offset: int = 0) -> dict[str, Any]:
+def search(query: str, type: Literal["song", "album", "artist", "playlist"] = "song",
+           limit: _count(50, "How many results") = 10, offset: _Offset = 0) -> dict[str, Any]:
     """Search NetEase Cloud Music. type: song | album | artist | playlist."""
     t = _TYPES.get(type)
     if not t:
@@ -572,7 +584,7 @@ def get_songs(ids: list[int]) -> dict[str, Any]:
 @mcp.tool()
 @_coded
 def get_lyrics(song_id: int, translation: bool = True) -> dict[str, Any]:
-    """Lyrics of a song as plain lines (timestamps removed); with the Chinese translation when there is one."""
+    """Lyrics of a song, with the Chinese translation when there is one."""
     j = api("song/lyric", {"id": int(song_id), "lv": -1, "kv": -1, "tv": -1})
     out = {"id": int(song_id)}
     if j.get("nolyric") or j.get("pureMusic"):
@@ -603,7 +615,7 @@ def _strip_lrc(text):
 
 @mcp.tool()
 @_coded
-def get_playlist(playlist_id: int, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+def get_playlist(playlist_id: int, limit: _count(500, "How many songs") = 100, offset: _Offset = 0) -> dict[str, Any]:
     """A playlist's details and its songs, each with when it was added (limit/offset page through long playlists)."""
     p = api("v6/playlist/detail", {"id": int(playlist_id), "n": 0, "s": 0}).get("playlist") or {}
     head = _playlist_head(p)
@@ -688,7 +700,7 @@ def my_playlists() -> dict[str, Any]:
 
 @mcp.tool()
 @_coded
-def liked_songs(limit: int = 100, offset: int = 0, since: str = "") -> dict[str, Any]:
+def liked_songs(limit: _count(500, "How many songs") = 100, offset: _Offset = 0, since: str = "") -> dict[str, Any]:
     """Songs you liked (❤), newest first, each with when you liked it. since: only songs liked on or after this date (YYYY-MM-DD, local time)."""
     me = _me()
     j = api("user/playlist", {"uid": me["uid"], "limit": 1, "offset": 0, "includeVideo": False}, need_login=True)
@@ -769,7 +781,7 @@ def _unique(ids):
 @mcp.tool()
 @_coded
 def create_playlist(name: str, song_ids: list[int] | None = None, description: str = "", private: bool = False) -> dict[str, Any]:
-    """Create a playlist in your library, optionally filled in one go: songs in the given order and a description. The result is checked against what NetEase stored."""
+    """Create a playlist in your library, optionally filled in one go: songs in the given order and a description."""
     p = api("playlist/create", {"name": name, "privacy": 10 if private else 0, "type": "NORMAL"}, need_login=True).get("playlist") or {}
     if not p.get("id"):
         raise NcmError("NCM_REJECTED", "playlist was not created")
@@ -814,7 +826,7 @@ def create_playlist(name: str, song_ids: list[int] | None = None, description: s
 @mcp.tool()
 @_coded
 def update_playlist(playlist_id: int, name: str | None = None, description: str | None = None) -> dict[str, Any]:
-    """Rename one of your playlists and/or change its description. Returns the previous values too."""
+    """Rename one of your playlists and/or change its description."""
     before = _playlist_state(playlist_id)
     if name is not None and name != before["name"]:
         api("playlist/update/name", {"id": int(playlist_id), "name": name}, need_login=True)
@@ -829,17 +841,18 @@ def update_playlist(playlist_id: int, name: str | None = None, description: str 
 @mcp.tool()
 @_coded
 def delete_playlist(playlist_id: int) -> dict[str, Any]:
-    """Delete one of your playlists. Only on the user's explicit request. (Deleted playlists can be restored in the NetEase Cloud Music app.)"""
+    """Delete one of your playlists. Only on the user's explicit request."""
     before = _playlist_state(playlist_id)
     api("playlist/remove", {"ids": json.dumps([int(playlist_id)])}, need_login=True)
-    return {"deleted": int(playlist_id), "name": before["name"], "tracks": len(before["order"])}
+    return {"deleted": int(playlist_id), "name": before["name"], "tracks": len(before["order"]),
+            "restore": "Can be restored in the NetEase Cloud Music app: 我的 → 创建 → ⋯ → 恢复歌单"}
 
 
 @mcp.tool()
 @_coded
 def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: list[int] | None = None,
                         order: list[int] | None = None) -> dict[str, Any]:
-    """Add songs to, remove songs from, and/or reorder one of your playlists (order: every song id in the new order). Returns where removed songs were and the previous order when reordering."""
+    """Add songs to, remove songs from, and/or reorder one of your playlists (order: every song id in the new order)."""
     pid = int(playlist_id)
     done = {"playlistId": pid}
     before = _playlist_state(pid)["order"] if (remove or order) else None
@@ -869,8 +882,8 @@ def edit_playlist_songs(playlist_id: int, add: list[int] | None = None, remove: 
 
 @mcp.tool()
 @_coded
-def play_ranking(period: str = "week", limit: int = 100) -> dict[str, Any]:
-    """Your most-played songs, as NetEase counts them: period "week" (the last 7 days) or "all" (all time)."""
+def play_ranking(period: Literal["week", "all"] = "week", limit: _count(100, "How many songs") = 100) -> dict[str, Any]:
+    """Your most-played songs: period "week" (the last 7 days) or "all" (all time)."""
     if period not in ("week", "all"):
         raise NcmError("NCM_REJECTED", 'period must be "week" or "all"')
     me = _me()
@@ -894,7 +907,7 @@ def personal_fm() -> dict[str, Any]:
 
 @mcp.tool()
 @_coded
-def recently_played(limit: int = 50) -> dict[str, Any]:
+def recently_played(limit: _count(300, "How many songs") = 50) -> dict[str, Any]:
     """Songs you played recently."""
     limit = max(1, min(int(limit), 300))
     j = api("play-record/song/list", {"limit": limit}, need_login=True)
