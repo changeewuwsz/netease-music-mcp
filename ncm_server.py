@@ -977,8 +977,32 @@ def delete_playlist(playlist_id: int) -> dict[str, Any]:
     """Delete one of your playlists. Only on the user's explicit request."""
     before = _playlist_state(playlist_id)
     api("playlist/remove", {"ids": json.dumps([int(playlist_id)])}, need_login=True)
-    return {"deleted": int(playlist_id), "name": before["name"], "tracks": len(before["order"]),
-            "restore": "Can be restored in the NetEase Cloud Music app: 我的 → 创建 → ⋯ → 恢复歌单"}
+    return {"deleted": int(playlist_id), "name": before["name"], "tracks": len(before["order"])}
+
+
+_RESTORE_IN_APP = "In the NetEase Cloud Music app: 我的 → 创建 → ⋯ → 恢复歌单"
+
+
+@mcp.tool()
+@_coded
+def restore_playlist(playlist_ids: list[int] | None = None) -> dict[str, Any]:
+    """Restore deleted playlists of yours by id."""
+    ids = _unique(playlist_ids)
+    if not ids:
+        return {"restored": [], "restoreInApp": _RESTORE_IN_APP}
+    _me()   # signed in?
+    j = _eapi("/api/playlist/recover", {"ids": json.dumps(ids)})
+    if j.get("code") in (405, 509, -460, -462):
+        raise NcmError("RATE_LIMITED")
+    if j.get("code") != 200:
+        log(f"playlist/recover: {str(j)[:200]}")
+    mine = {p["id"]: p for p in api("user/playlist", {"uid": _me()["uid"], "limit": 1000, "offset": 0,
+                                                      "includeVideo": False}, need_login=True).get("playlist") or []}
+    out = {"restored": [{"id": i, "name": mine[i].get("name"), "tracks": mine[i].get("trackCount")} for i in ids if i in mine]}
+    failed = [i for i in ids if i not in mine]
+    if failed:
+        out.update(notRestored=failed, restoreInApp=_RESTORE_IN_APP)
+    return out
 
 
 @mcp.tool()

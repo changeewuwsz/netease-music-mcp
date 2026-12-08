@@ -30,6 +30,9 @@ Cloud Music app — your password never touches the server.
 - **Every change can be undone.** Tools that change a playlist return what it was before (old name and
   description, where removed songs were, the previous order).
   **改动都能撤回。** 改歌单的工具会返回改之前的样子（旧名字和简介、删掉的歌原来的位置、原来的顺序）。
+- **Deleted a playlist by mistake? Get it back from the chat.** `restore_playlist` brings deleted playlists
+  back, songs and all.
+  **误删的歌单在对话里就能恢复**，歌曲都还在。
 - **One-line install, local or remote.** `uvx` runs it on your own computer for Claude Desktop / Claude Code;
   `--http` serves it to claude.ai, ChatGPT or any agent, protected by OAuth. Tested with Claude and ChatGPT.
   **一行命令安装，本地远程都行。** 本机直接给 Claude Desktop / Claude Code 用；加 `--http` 就能给 claude.ai、
@@ -53,6 +56,7 @@ Cloud Music app — your password never touches the server.
 | `like_song` | Like / unlike · 红心 / 取消红心 |
 | `create_playlist` | Create a playlist with its songs in order and a description, in one go · 一次建好歌单（歌曲、顺序、简介） |
 | `update_playlist`, `edit_playlist_songs`, `delete_playlist` | Rename, describe, add / remove / reorder songs, delete — each returns what it was before · 改名、改简介、加删歌、调顺序、删歌单（都会返回改之前的样子） |
+| `restore_playlist` | Bring back playlists you deleted · 恢复删掉的歌单 |
 | `ncm_troubleshoot` | Explains an error code · 解释错误代码 |
 
 ## Run · 运行
